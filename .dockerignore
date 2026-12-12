@@ -8,7 +8,7 @@ __pycache__
 *.pyc
 corpora
 platform-help
-data/corpora
+data
 docs
 tests
 .github

@@ -3,8 +3,8 @@
 # One platform version as a data-only image.
 #
 #   docker build -f Dockerfile.data \
-#     --build-arg VERSION=8.3.10.2772 \
-#     -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 .
+#     -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 \
+#     data/containers/8.3.10.2772
 #
 # The image contains the parsed corpus and every precomputed vector of that
 # version, and nothing else.  There is no shell, no Python and no database:
@@ -18,4 +18,4 @@ ARG VERSION
 LABEL org.opencontainers.image.title="platform-help data" \
       org.opencontainers.image.description="8.3 platform help corpus and precomputed embeddings" \
       org.opencontainers.image.version="${VERSION}"
-COPY data/containers/${VERSION}/ /data/
+COPY . /data/

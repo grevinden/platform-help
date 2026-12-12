@@ -171,8 +171,9 @@ platform-help eval --db data/db --sidecar data/sidecar --limit 10
 Сначала публикуются тома данных — по одному образу `FROM scratch` на версию:
 
 ```sh
-docker build -f Dockerfile.data --build-arg VERSION=8.3.10.2772 \
-  -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 .
+docker build -f Dockerfile.data \
+  -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 \
+  data/containers/8.3.10.2772
 ```
 
 В образе нет ни shell, ни Python: только `/data` с корпусом и
