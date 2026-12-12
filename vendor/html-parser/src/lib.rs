@@ -59,6 +59,17 @@ struct TypeInfo {
     iter_element_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     xdto_name: Option<String>,
+    /// Prose chapters of the type article. Without them a type card carries
+    /// only its name, so descriptive queries ("collection addressed by index")
+    /// cannot reach the type at all.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    notes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    examples: Vec<CodeExample>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    see_also: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -575,6 +586,10 @@ fn parse_type_html(html_path: &Path, _type_dir: &Path) -> Result<Option<TypeInfo
                     let iter_element_types =
                         scraper_parser::extract_iter_element_types(&html_content);
                     let xdto_name = scraper_parser::extract_xdto_name(&html_content);
+                    let description = scraper_parser::extract_description(&html_content);
+                    let notes = scraper_parser::extract_notes(&html_content);
+                    let examples = scraper_parser::extract_examples(&html_content);
+                    let see_also = scraper_parser::extract_see_also(&html_content);
 
                     return Ok(Some(TypeInfo {
                         name: russian,
@@ -583,6 +598,10 @@ fn parse_type_html(html_path: &Path, _type_dir: &Path) -> Result<Option<TypeInfo
                         context,
                         iter_element_types,
                         xdto_name,
+                        description,
+                        notes,
+                        examples,
+                        see_also,
                     }));
                 }
             }

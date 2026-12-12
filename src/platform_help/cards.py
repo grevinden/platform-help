@@ -293,9 +293,20 @@ def build_graph(corpus: dict[str, Any], *, corpus_id: str, platform_version: str
                 name = clean(name)
                 if name and name not in existing["iter_element_types"]:
                     existing["iter_element_types"].append(name)
+            if not existing.get("description") and clean(raw.get("description")):
+                existing["description"] = clean(raw.get("description"))
+            if not existing.get("notes") and clean(raw.get("notes")):
+                existing["notes"] = clean(raw.get("notes"))
+            extra_refs = [clean(x) for x in (raw.get("see_also") or []) if clean(x)]
+            fresh_refs = [ref for ref in extra_refs if ref not in existing["see_also"]]
+            if fresh_refs:
+                existing["see_also"].extend(fresh_refs)
+                see_also_pending.append((existing["id"], fresh_refs))
             continue
         tid = record_id("t", platform_version, "type", en)
         iter_types = [clean(x) for x in (raw.get("iter_element_types") or []) if clean(x)]
+        see_also_raw = [clean(x) for x in (raw.get("see_also") or []) if clean(x)]
+        examples = _example_cards(graph, tid, ru, list(raw.get("examples") or []))
         card = {
             "id": tid,
             "kind": "type",
@@ -304,8 +315,8 @@ def build_graph(corpus: dict[str, Any], *, corpus_id: str, platform_version: str
             "type_name": None,
             "type_english": None,
             "syntax": None,
-            "description": None,
-            "notes": None,
+            "description": clean(raw.get("description")) or None,
+            "notes": clean(raw.get("notes")) or None,
             "params": [],
             "returns": [],
             "property_types": [],
@@ -314,8 +325,8 @@ def build_graph(corpus: dict[str, Any], *, corpus_id: str, platform_version: str
             "is_readonly": None,
             "min_version": clean(raw.get("min_version")) or None,
             "contexts": _context_flags(raw.get("context")),
-            "see_also": [],
-            "examples": [],
+            "see_also": see_also_raw,
+            "examples": examples,
             "keys": [ru.lower(), en.lower()] if en.lower() != ru.lower() else [ru.lower()],
             "synthetic": False,
         }
@@ -323,6 +334,8 @@ def build_graph(corpus: dict[str, Any], *, corpus_id: str, platform_version: str
         type_by_en[en] = card
         type_by_ru[ru] = card
         type_ids[en] = tid
+        if see_also_raw:
+            see_also_pending.append((tid, see_also_raw))
     # synthetic container for the global context (its properties exist, the type article does not)
     if "Global context" not in type_by_en:
         tid = record_id("t", platform_version, "type", "Global context")
