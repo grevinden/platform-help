@@ -16,11 +16,20 @@ extractor accepts every archive and produces the same JSON byte for byte (checke
 against the published 8.3.27.2490 package).
 
 Cross-version ``version_of`` edges connect the same object in adjacent versions.
-The build is always full: wipe, extract, embed, load.
+The build is always full: wipe, then embed and load.
+
+Extraction can be skipped when the parsed corpora are already present::
+
+    corpora/8.3.27.2490/platform_data.json
+    corpora/8.3.27.2490/manifest.json
+
+``build(..., reuse_corpora=True)`` verifies each corpus against the sha256 in
+its manifest and does not need the ``.hbk`` archives at all.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -89,6 +98,51 @@ def discover_versions(root: str | Path) -> list[tuple[str, Path]]:
             f"no platform archives under {root}; expected <version>/{REQUIRED_FILES[0]}"
         )
     return versions
+
+
+def discover_corpora(root: str | Path) -> list[tuple[str, Path, Path]]:
+    """Return ``[(version, corpus, manifest)]`` for already extracted corpora.
+
+    A corpus may be stored as ``platform_data.json`` or, for the repository,
+    as ``platform_data.json.gz`` (49 MB of JSON become 3.8 MB).
+    """
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"corpus root not found: {root}")
+    found: list[tuple[str, Path, Path]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir():
+            continue
+        manifest = child / "manifest.json"
+        corpus = next(
+            (
+                child / name
+                for name in ("platform_data.json", "platform_data.json.gz")
+                if (child / name).exists()
+            ),
+            None,
+        )
+        if manifest.exists() and corpus is not None:
+            found.append((child.name, corpus, manifest))
+    if not found:
+        raise FileNotFoundError(
+            f"no extracted corpora under {root}; expected <version>/platform_data.json"
+            ".gz and <version>/manifest.json"
+        )
+    return found
+
+
+def load_corpus_file(path: str | Path) -> tuple[dict[str, Any], bytes]:
+    """Load a plain or gzipped corpus; return it with the uncompressed bytes.
+
+    The manifest's sha256 is always the hash of the uncompressed JSON, so the
+    same manifest identifies both the plain and the gzipped copy.
+    """
+    path = Path(path)
+    raw = path.read_bytes()
+    if path.suffix == ".gz":
+        raw = gzip.decompress(raw)
+    return json.loads(raw), raw
 
 
 def extract_version(
@@ -287,7 +341,7 @@ def _counts_by_version(graphs: list[Graph], versions: list[str]) -> dict[str, di
 
 
 def build(
-    hbk_root: str | Path,
+    hbk_root: str | Path | None,
     db_path: str | Path,
     *,
     corpus_root: str | Path | None = None,
@@ -297,26 +351,52 @@ def build(
     batch_edges: int = 128,
     workers: int = 4,
     extractor: str = DEFAULT_EXTRACTOR,
+    reuse_corpora: bool = False,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    """Full rebuild of ``db_path`` from ``hbk_root``; returns the written manifest."""
+    """Full rebuild of ``db_path``; returns the written manifest.
+
+    Pass either ``hbk_root`` (extract the archives) or ``reuse_corpora=True``
+    (take ``corpus_root/<version>/`` as is, verified against its manifest).
+    """
+    if reuse_corpora and hbk_root is not None:
+        raise ValueError("pass either hbk_root or reuse_corpora=True, not both")
+    if not reuse_corpora and hbk_root is None:
+        raise ValueError("hbk_root is required unless reuse_corpora=True")
     db_path = Path(db_path)
     corpus_root = Path(corpus_root) if corpus_root else db_path.parent / "corpora"
     sidecar_path = Path(sidecar_path) if sidecar_path else db_path.parent / "sidecar"
 
-    versions = discover_versions(hbk_root)
-    log.info("versions: %s", ", ".join(version for version, _ in versions))
+    sources: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    if reuse_corpora:
+        for version, corpus_path, manifest_path in discover_corpora(corpus_root):
+            meta = read_manifest(manifest_path)
+            if meta.get("platform_version") != version:
+                raise ValueError(
+                    f"{manifest_path}: platform_version "
+                    f"{meta.get('platform_version')!r} does not match {version!r}"
+                )
+            corpus, raw = load_corpus_file(corpus_path)
+            digest = hashlib.sha256(raw).hexdigest()
+            if meta.get("sha256") and digest != meta["sha256"]:
+                raise ValueError(f"{corpus_path}: sha256 does not match its manifest")
+            sources.append((version, corpus, meta))
+    else:
+        assert hbk_root is not None
+        for version, hbk_dir in discover_versions(hbk_root):
+            corpus_path, manifest_path = extract_version(
+                hbk_dir, version, corpus_root, extractor=extractor
+            )
+            sources.append((version, load_corpus(corpus_path), read_manifest(manifest_path)))
+
+    log.info("versions: %s", ", ".join(version for version, _, _ in sources))
 
     graphs: list[Graph] = []
     corpus_meta: list[dict[str, Any]] = []
-    for version, hbk_dir in versions:
-        corpus_path, manifest_path = extract_version(
-            hbk_dir, version, corpus_root, extractor=extractor
-        )
-        meta = read_manifest(manifest_path)
+    for version, corpus, meta in sources:
         corpus_meta.append(meta)
         graph = build_graph(
-            load_corpus(corpus_path),
+            corpus,
             corpus_id=meta["corpus_id"],
             platform_version=version,
         )
@@ -331,7 +411,7 @@ def build(
     cross_refs = link_cross_version_refs(graphs)
     log.info("versions: %s, cross-references: %s", cross, cross_refs)
     fill_edge_texts(graphs)
-    counts_by_version = _counts_by_version(graphs, [version for version, _ in versions])
+    counts_by_version = _counts_by_version(graphs, [version for version, _, _ in sources])
 
     shutil.rmtree(db_path, ignore_errors=True)
     shutil.rmtree(sidecar_path, ignore_errors=True)

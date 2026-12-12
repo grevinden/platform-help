@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "corpus_id": "platform-help-8.3.10.2772",
+  "platform_version": "8.3.10.2772",
+  "extractor_version": "html-parser/0.1.0+hbk1",
+  "corpus_file": "platform_data.json.gz",
+  "sha256": "cb4a488df6f9b37d29f294a6adc2fb4a3249dad7301ab0f6c144f86cce20ed46"
+}

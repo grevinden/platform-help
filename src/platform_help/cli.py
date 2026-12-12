@@ -33,6 +33,7 @@ def _build(args: argparse.Namespace) -> int:
         batch_edges=args.batch_edges,
         workers=args.workers,
         extractor=args.extractor,
+        reuse_corpora=args.reuse_corpora,
         limit=args.limit,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -110,12 +111,17 @@ def parser() -> argparse.ArgumentParser:
     )
     build_cmd.add_argument(
         "--hbk-root",
-        required=True,
+        default=None,
         help="каталог с подкаталогами версий: <root>/<version>/shcntx_ru.hbk",
     )
     build_cmd.add_argument("--db", required=True, help="каталог SurrealDB (surrealkv)")
     build_cmd.add_argument("--sidecar", default=None, help="каталог sidecar (ColBERT/sparse)")
     build_cmd.add_argument("--corpus-root", default=None, help="где хранить распакованные корпуса")
+    build_cmd.add_argument(
+        "--reuse-corpora",
+        action="store_true",
+        help="не распаковывать hbk: взять готовые корпуса из --corpus-root (json или gzip)",
+    )
     build_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     build_cmd.add_argument("--workers", type=int, default=4)
     build_cmd.add_argument("--batch-cards", type=int, default=64)

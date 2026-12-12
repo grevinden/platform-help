@@ -6,6 +6,5 @@ __pycache__/
 .buildlog/
 .idea/
 data/
-corpora/
 platform-help/
 .opencode/
