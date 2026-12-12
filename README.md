@@ -112,14 +112,44 @@ platform-help build --reuse-corpora --corpus-root corpora \
   --db data/db --sidecar data/sidecar
 ```
 
-Сборка всегда полная в части эмбеддингов: каталоги базы и sidecar удаляются,
-все карточки и рёбра эмбеддятся, индексы строятся в конце. Никаких
-инкрементальных импортов и кэшей эмбеддингов нет: неизменённые карточки
-дедуплицируются уже в базе, а не между сборками.
+Граф и индексы строятся заново, но эмбеддинги можно не пересчитывать.
+Готовые векторы живут в пер-версионных **томах данных**:
+
+```
+data/containers/<версия>/corpora/<версия>/platform_data.json.gz
+data/containers/<версия>/corpora/<версия>/manifest.json
+data/containers/<версия>/embeddings.db
+data/containers/<версия>/manifest.json
+```
+
+`embeddings.db` — SQLite «ключ → вектор». Каждый вектор лежит под двумя
+ключами: `canonical_id` + digest состояния объекта и sha256 текста, который
+эмбеддился. Совпавший текст или неизменённое состояние переиспользуют вектор;
+новыми считаются только появившиеся и изменённые фрагменты. Хранилище
+дедуплицирует blob-ы: два ключа одного вектора занимают одно место.
+
+```sh
+# нарезать готовую базу на тома (копирование, без эмбеддингов)
+platform-help pack --db data/db --sidecar data/sidecar \
+  --corpora corpora --out data/containers
+
+# собрать базу из томов без обращения к сервису
+platform-help build --offline \
+  --data data/containers/8.3.10.2772 \
+  --data data/containers/8.3.18.1959 \
+  --data data/containers/8.3.27.2490 \
+  --db data/db --sidecar data/sidecar
+```
+
+`--offline` превращает промах кэша в ошибку, `--cache FILE` подключает
+отдельный файл кэша только для чтения, `--cache-out FILE` дописывает новые
+векторы. Сборка из томов даёт побайтово те же ColBERT и sparse, те же плотные
+векторы и те же результаты поиска, что и исходная база.
 
 Эмбеддинги считает bge-m3 (`dense 1024 + sparse + ColBERT`, реранк
 bge-reranker-v2-m3). Адрес задаётся `--embed-url` (по умолчанию
-`http://192.168.1.99:60174`). Сборка трёх версий занимает около 80 минут.
+`http://192.168.1.99:60174`). Сборка трёх версий с нуля занимает около 80
+минут; сборка из готовых томов — минуты и не требует сервиса.
 
 ## Качество поиска
 
@@ -138,15 +168,27 @@ platform-help eval --db data/db --sidecar data/sidecar --limit 10
 
 ## Сборка образа
 
+Сначала публикуются тома данных — по одному образу `FROM scratch` на версию:
+
 ```sh
-docker build -t platform-help:8.3.27.2490 .
+docker build -f Dockerfile.data --build-arg VERSION=8.3.10.2772 \
+  -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 .
 ```
 
-Стадии: `extractor` собирает `html-parser`, `python-deps` ставит пакет,
-`base` — код без данных (её собирает CI: `docker build --target base .`),
-`image` (по умолчанию) добавляет `data/db` и `data/sidecar`. Исходные архивы
-справки в репозиторий не входят (в нём только распарсенные корпуса), поэтому
-финальную стадию собирают после `build`.
+В образе нет ни shell, ни Python: только `/data` с корпусом и
+`embeddings.db`. Итоговый образ копирует тома в стадии сборки и собирает базу
+с `--offline`, поэтому сервис эмбеддингов не нужен:
+
+```sh
+docker build -t ghcr.io/grevinden/platform-help:8.3.27.2490 .
+```
+
+Стадии основного Dockerfile: `extractor` собирает `html-parser`,
+`python-deps` ставит пакет, `base` — код без данных (её собирает CI:
+`docker build --target base .`), `image` (по умолчанию) копирует тома данных,
+собирает из них `/data/db` + `/data/sidecar` и удаляет тома. Версии томов
+задаются `--build-arg DATA_VERSION_1=…` (и `_2`, `_3`), реестр —
+`DATA_IMAGE`.
 
 ## Конфигурация
 

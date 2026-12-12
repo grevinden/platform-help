@@ -132,6 +132,7 @@ DEFINE FIELD tool_version ON manifest TYPE string;
 DEFINE FIELD counts ON manifest TYPE object FLEXIBLE;
 DEFINE FIELD versions ON manifest TYPE array<object> FLEXIBLE;
 DEFINE FIELD synonyms ON manifest TYPE int;
+DEFINE FIELD cache ON manifest TYPE option<object> FLEXIBLE;
 DEFINE FIELD relations ON manifest TYPE array<string>;
 
 DEFINE TABLE synonym SCHEMAFULL;

@@ -153,6 +153,26 @@ class Sidecar:
                 scores[int(record)] = scores.get(int(record), 0.0) + float(value) * float(weight)
         return scores
 
+    # -- raw export -----------------------------------------------------
+    def close(self) -> None:
+        self._matrix = None
+
+    def locate(self, key: str) -> int | None:
+        return self.index.get(key)
+
+    def raw(self, record: int) -> np.ndarray:
+        """Raw FP16 token matrix, exactly as the writer stored it."""
+        start, count = self.offsets[record]
+        return np.array(self._matrix[start : start + count], dtype=COLBERT_DTYPE)
+
+    def sparse(self, record: int) -> tuple[np.ndarray, np.ndarray]:
+        start = int(self._s_offsets[record])
+        end = int(self._s_offsets[record + 1])
+        return (
+            np.array(self._s_indices[start:end], dtype=np.int32),
+            np.array(self._s_values[start:end], dtype=np.float32),
+        )
+
     # -- ColBERT --------------------------------------------------------
     def colbert(self, record: int) -> np.ndarray:
         start, count = self.offsets[record]

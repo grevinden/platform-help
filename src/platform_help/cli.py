@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .build import DEFAULT_EMBED_URL, DEFAULT_EXTRACTOR, build
 from .evaluate import DEFAULT_GOLDEN, evaluate, load_cases
+from .pack import pack
 from .search import Searcher
 from .server import create_server
 
@@ -34,9 +35,30 @@ def _build(args: argparse.Namespace) -> int:
         workers=args.workers,
         extractor=args.extractor,
         reuse_corpora=args.reuse_corpora,
+        data_roots=args.data,
+        cache_paths=args.cache,
+        cache_out=args.cache_out,
+        offline=args.offline,
         limit=args.limit,
     )
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _pack(args: argparse.Namespace) -> int:
+    versions = (
+        [item.strip() for item in args.versions.split(",") if item.strip()]
+        if args.versions
+        else None
+    )
+    summary = pack(
+        args.db,
+        args.sidecar,
+        args.corpora,
+        args.out,
+        versions=versions,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -122,6 +144,31 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="не распаковывать hbk: взять готовые корпуса из --corpus-root (json или gzip)",
     )
+    build_cmd.add_argument(
+        "--data",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="том данных версии: DIR/corpora/<version>/ + DIR/embeddings.db (можно несколько)",
+    )
+    build_cmd.add_argument(
+        "--cache",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="файл кэша эмбеддингов (SQLite) только для чтения",
+    )
+    build_cmd.add_argument(
+        "--cache-out",
+        default=None,
+        metavar="FILE",
+        help="куда дописывать новые векторы (SQLite)",
+    )
+    build_cmd.add_argument(
+        "--offline",
+        action="store_true",
+        help="не обращаться к сервису: отсутствие вектора в кэше — ошибка",
+    )
     build_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     build_cmd.add_argument("--workers", type=int, default=4)
     build_cmd.add_argument("--batch-cards", type=int, default=64)
@@ -133,6 +180,18 @@ def parser() -> argparse.ArgumentParser:
     )
     build_cmd.add_argument("--limit", type=int, default=None, help="ограничить число карточек (тест)")
     build_cmd.set_defaults(func=_build)
+
+    pack_cmd = sub.add_parser(
+        "pack", help="нарезать готовую БД в пер-версионные тома (корпус + кэш векторов)"
+    )
+    pack_cmd.add_argument("--db", required=True)
+    pack_cmd.add_argument("--sidecar", required=True)
+    pack_cmd.add_argument("--corpora", required=True, help="каталог с <version>/platform_data.json[.gz]")
+    pack_cmd.add_argument("--out", required=True, help="корень томов данных")
+    pack_cmd.add_argument(
+        "--versions", default=None, help="список версий через запятую (по умолчанию все из манифеста)"
+    )
+    pack_cmd.set_defaults(func=_pack)
 
     serve_cmd = sub.add_parser("serve", help="запустить MCP-сервер")
     serve_cmd.add_argument("--db", required=True)

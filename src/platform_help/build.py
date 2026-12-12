@@ -33,10 +33,12 @@ import gzip
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -48,12 +50,24 @@ from .cards import (
     Graph,
     build_graph,
     build_synonyms,
+    card_cache_signature,
+    edge_cache_signature,
+    endpoint_signatures,
     fill_edge_texts,
     link_cross_version_refs,
     load_corpus,
     merge_versions,
     record_id,
     summarize,
+)
+from .embcache import (
+    CachedVector,
+    CacheMiss,
+    EmbeddingCache,
+    content_key,
+    file_digest,
+    from_service,
+    text_key,
 )
 from .embed import EmbeddingService
 from .sidecar import SidecarWriter
@@ -190,6 +204,99 @@ def read_manifest(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+@dataclass(slots=True)
+class _Slot:
+    """One embedding input plus the cache keys that identify it."""
+
+    text: str
+    keys: tuple[str, ...]
+
+
+def _version_sort_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"[0-9]+", version))
+
+
+def _card_slots(card: dict[str, Any]) -> tuple[_Slot, _Slot]:
+    """Cache slots for the card body (ColBERT) and its title (hybrid)."""
+    identity = card.get("canonical_id") or card["id"]
+    signature = card_cache_signature(card)
+    text = card["search_text"][:CARD_TEXT_LIMIT]
+    title = card["title_text"]
+    return (
+        _Slot(
+            text,
+            (
+                content_key("card", identity, signature),
+                text_key("card", text, max_length=512),
+            ),
+        ),
+        _Slot(
+            title,
+            (
+                content_key("title", identity, signature),
+                text_key("title", title),
+            ),
+        ),
+    )
+
+
+def _edge_slot(
+    edge: dict[str, Any], endpoints: dict[str, tuple[str, str]]
+) -> _Slot:
+    text = (edge.get("text") or "")[:EDGE_TEXT_LIMIT]
+    signature = edge_cache_signature(edge, endpoints)
+    return _Slot(
+        text,
+        (
+            content_key("edge", edge["kind"], signature),
+            text_key("edge", text, max_length=256),
+        ),
+    )
+
+
+def _vectors(
+    pool: ThreadPoolExecutor,
+    service: EmbeddingService,
+    cache: EmbeddingCache | None,
+    slots: Sequence[_Slot],
+    *,
+    colbert: bool,
+    max_length: int = 512,
+    offline: bool = False,
+) -> list[CachedVector]:
+    """Return vectors for the slots, embedding only cache misses."""
+    out: list[CachedVector | None] = [None] * len(slots)
+    missing: list[int] = []
+    for index, slot in enumerate(slots):
+        found = cache.lookup(slot.keys) if cache is not None else None
+        if found is None:
+            missing.append(index)
+            if cache is not None:
+                cache.misses += 1
+        else:
+            out[index] = found
+    if not missing:
+        return [vector for vector in out if vector is not None]
+    if offline:
+        raise CacheMiss(
+            "offline mode: " + str(len(missing)) + " of " + str(len(slots))
+            + " embeddings are not precomputed"
+        )
+    fresh = _encode(
+        pool,
+        service,
+        [slots[index].text for index in missing],
+        colbert=colbert,
+        max_length=max_length,
+    )
+    for index, vector in zip(missing, fresh, strict=True):
+        cached = from_service(vector)
+        out[index] = cached
+        if cache is not None and cache.writable:
+            cache.put(slots[index].keys, cached)
+    return [vector for vector in out if vector is not None]
+
+
 def _encode(
     pool: ThreadPoolExecutor,
     service: EmbeddingService,
@@ -221,25 +328,41 @@ def _write_cards(
     sidecar: SidecarWriter,
     *,
     batch: int,
+    cache: EmbeddingCache | None = None,
+    offline: bool = False,
 ) -> None:
     total = len(graph.cards)
     done = 0
     for chunk in chunks(graph.cards, batch):
-        texts = [card["search_text"][:CARD_TEXT_LIMIT] for card in chunk]
-        vectors = _encode(pool, service, texts, colbert=True, max_length=512)
-        titles = _encode(
-            pool, service, [card["title_text"] for card in chunk], colbert=False
+        slots = [_card_slots(card) for card in chunk]
+        vectors = _vectors(
+            pool,
+            service,
+            cache,
+            [slot[0] for slot in slots],
+            colbert=True,
+            max_length=512,
+            offline=offline,
+        )
+        titles = _vectors(
+            pool,
+            service,
+            cache,
+            [slot[1] for slot in slots],
+            colbert=False,
+            offline=offline,
         )
         rows = []
         for card, vector, title in zip(chunk, vectors, titles, strict=True):
+            plain = vector.as_lists()
             sidecar.add(
                 card["id"], vector.tokens, vector.sparse_indices, vector.sparse_values
             )
             row = prepare_card(card)
-            row["embedding"] = vector.dense
-            row["title_embedding"] = title.dense
-            row["sparse_indices"] = vector.sparse_indices
-            row["sparse_values"] = vector.sparse_values
+            row["embedding"] = plain["dense"]
+            row["title_embedding"] = title.as_lists()["dense"]
+            row["sparse_indices"] = plain.get("sparse_indices")
+            row["sparse_values"] = plain.get("sparse_values")
             rows.append(row)
         execute(db, "INSERT INTO card $rows", {"rows": rows})
         done += len(chunk)
@@ -283,32 +406,40 @@ def _write_edges(
     pool: ThreadPoolExecutor,
     graph: Graph,
     sidecar: SidecarWriter,
+    endpoints: dict[str, tuple[str, str]],
     *,
     batch: int,
+    cache: EmbeddingCache | None = None,
+    offline: bool = False,
 ) -> int:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    texts_by_key: dict[str, str] = {}
+    grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for edge in graph.edges:
         key = _edge_key(edge)
-        text = (edge.get("text") or "")[:EDGE_TEXT_LIMIT]
         edge["key"] = key
-        texts_by_key[key] = text
         _, row = prepare_edge(dict(edge))
         row["key"] = key
-        grouped.setdefault(edge["kind"], []).append(row)
+        grouped.setdefault(edge["kind"], []).append((edge, row))
 
     total = len(graph.edges)
     done = 0
-    for kind, rows in grouped.items():
-        for chunk in chunks(rows, batch):
-            texts = [texts_by_key[row["key"]] for row in chunk]
-            vectors = _encode(pool, service, texts, colbert=True, max_length=256)
-            for row, vector in zip(chunk, vectors, strict=True):
+    for kind, pairs in grouped.items():
+        for chunk in chunks(pairs, batch):
+            slots = [_edge_slot(edge, endpoints) for edge, _ in chunk]
+            vectors = _vectors(
+                pool,
+                service,
+                cache,
+                slots,
+                colbert=True,
+                max_length=256,
+                offline=offline,
+            )
+            for (_edge, row), vector in zip(chunk, vectors, strict=True):
                 sidecar.add(
                     row["key"], vector.tokens, vector.sparse_indices, vector.sparse_values
                 )
-                row["embedding"] = vector.dense
-            sql, params = _relate_batch(kind, chunk)
+                row["embedding"] = vector.as_lists()["dense"]
+            sql, params = _relate_batch(kind, [row for _, row in chunk])
             execute(db, sql, params)
             done += len(chunk)
             log.info("edges %s/%s (%s)", done, total, kind)
@@ -340,6 +471,17 @@ def _counts_by_version(graphs: list[Graph], versions: list[str]) -> dict[str, di
     return out
 
 
+def verify_volume(root: Path, cache_path: Path) -> None:
+    """Check a packed data volume against its own manifest, when present."""
+    manifest_path = root / "manifest.json"
+    if not manifest_path.exists():
+        return
+    meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected = meta.get("embedding_cache_sha256")
+    if expected and file_digest(cache_path) != expected:
+        raise ValueError(f"{root}: embeddings.db does not match the volume manifest")
+
+
 def build(
     hbk_root: str | Path | None,
     db_path: str | Path,
@@ -352,24 +494,40 @@ def build(
     workers: int = 4,
     extractor: str = DEFAULT_EXTRACTOR,
     reuse_corpora: bool = False,
+    data_roots: Sequence[str | Path] = (),
+    cache_paths: Sequence[str | Path] = (),
+    cache_out: str | Path | None = None,
+    offline: bool = False,
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Full rebuild of ``db_path``; returns the written manifest.
 
-    Pass either ``hbk_root`` (extract the archives) or ``reuse_corpora=True``
-    (take ``corpus_root/<version>/`` as is, verified against its manifest).
+    Sources, exactly one kind:
+
+    * ``hbk_root`` — extract the archives;
+    * ``reuse_corpora=True`` — take ``corpus_root/<version>/`` as is;
+    * ``data_roots`` — one data volume per platform version, each holding
+      ``corpora/<version>/`` and ``embeddings.db`` (a precomputed vector cache).
+
+    With a cache, only missing vectors are embedded; ``offline=True`` turns a
+    miss into an error instead of a service call.
     """
     if reuse_corpora and hbk_root is not None:
         raise ValueError("pass either hbk_root or reuse_corpora=True, not both")
-    if not reuse_corpora and hbk_root is None:
-        raise ValueError("hbk_root is required unless reuse_corpora=True")
+    if data_roots and (hbk_root is not None or reuse_corpora):
+        raise ValueError("data_roots cannot be combined with hbk_root or reuse_corpora")
+    if not data_roots and not reuse_corpora and hbk_root is None:
+        raise ValueError("one of hbk_root, reuse_corpora or data_roots is required")
+    if offline and not cache_paths and not data_roots and cache_out is None:
+        raise ValueError("offline=True needs a precomputed embedding cache")
     db_path = Path(db_path)
     corpus_root = Path(corpus_root) if corpus_root else db_path.parent / "corpora"
     sidecar_path = Path(sidecar_path) if sidecar_path else db_path.parent / "sidecar"
 
     sources: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    if reuse_corpora:
-        for version, corpus_path, manifest_path in discover_corpora(corpus_root):
+
+    def load_reused(root: Path) -> None:
+        for version, corpus_path, manifest_path in discover_corpora(root):
             meta = read_manifest(manifest_path)
             if meta.get("platform_version") != version:
                 raise ValueError(
@@ -381,6 +539,22 @@ def build(
             if meta.get("sha256") and digest != meta["sha256"]:
                 raise ValueError(f"{corpus_path}: sha256 does not match its manifest")
             sources.append((version, corpus, meta))
+
+    if data_roots:
+        for root in data_roots:
+            path = Path(root)
+            cache_path = path / "embeddings.db"
+            if not cache_path.exists():
+                raise FileNotFoundError(f"data volume has no embeddings.db: {path}")
+            verify_volume(path, cache_path)
+            load_reused(path / "corpora")
+        seen: set[str] = set()
+        for version, _, _ in sources:
+            if version in seen:
+                raise ValueError(f"duplicate platform version across data volumes: {version}")
+            seen.add(version)
+    elif reuse_corpora:
+        load_reused(corpus_root)
     else:
         assert hbk_root is not None
         for version, hbk_dir in discover_versions(hbk_root):
@@ -389,6 +563,7 @@ def build(
             )
             sources.append((version, load_corpus(corpus_path), read_manifest(manifest_path)))
 
+    sources.sort(key=lambda item: _version_sort_key(item[0]))
     log.info("versions: %s", ", ".join(version for version, _, _ in sources))
 
     graphs: list[Graph] = []
@@ -413,6 +588,16 @@ def build(
     fill_edge_texts(graphs)
     counts_by_version = _counts_by_version(graphs, [version for version, _, _ in sources])
 
+    cache_sources = [Path(path) for path in cache_paths]
+    cache_sources.extend(Path(root) / "embeddings.db" for root in data_roots)
+    cache = (
+        EmbeddingCache(cache_sources, out=cache_out)
+        if (cache_sources or cache_out is not None)
+        else None
+    )
+    by_id = {card["id"]: card for graph in graphs for card in graph.cards}
+    endpoints = endpoint_signatures(by_id)
+
     shutil.rmtree(db_path, ignore_errors=True)
     shutil.rmtree(sidecar_path, ignore_errors=True)
     db_path.mkdir(parents=True, exist_ok=True)
@@ -429,7 +614,16 @@ def build(
             for graph in graphs:
                 if not graph.cards:
                     continue
-                _write_cards(db, service, pool, graph, sidecar, batch=batch_cards)
+                _write_cards(
+                    db,
+                    service,
+                    pool,
+                    graph,
+                    sidecar,
+                    batch=batch_cards,
+                    cache=cache,
+                    offline=offline,
+                )
                 total_cards += len(graph.cards)
                 for row in build_synonyms(graph):
                     existing = synonyms.get(row["term"])
@@ -442,7 +636,17 @@ def build(
             for graph in graphs:
                 if not graph.edges:
                     continue
-                _write_edges(db, service, pool, graph, sidecar, batch=batch_edges)
+                _write_edges(
+                    db,
+                    service,
+                    pool,
+                    graph,
+                    sidecar,
+                    endpoints,
+                    batch=batch_edges,
+                    cache=cache,
+                    offline=offline,
+                )
                 total_edges += len(graph.edges)
 
         rows = [
@@ -483,13 +687,31 @@ def build(
             "relations": list(EDGE_META),
             "synonyms": len(synonyms),
             "counts": counts_by_version,
+            "cache": (
+                {
+                    "hits": cache.hits,
+                    "misses": cache.misses,
+                    "stored": cache.stored,
+                }
+                if cache is not None
+                else None
+            ),
         }
         write_manifest(db, manifest)
         write_relation_meta(db)
+        if cache is not None:
+            log.info(
+                "embedding cache: %s hits, %s misses, %s stored",
+                cache.hits,
+                cache.misses,
+                cache.stored,
+            )
         return manifest
     finally:
         sidecar.close(manifest={"cards": total_cards, "edges": total_edges})
         db.close()
+        if cache is not None:
+            cache.close()
 
 
 __all__ = [

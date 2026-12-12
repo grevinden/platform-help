@@ -1179,6 +1179,9 @@ CHANGE_FIELDS = (
 )
 
 
+SIGNATURE_FIELDS = CHANGE_FIELDS
+
+
 def _comparable(card: dict[str, Any], name: str) -> Any:
     value = card.get(name)
     if isinstance(value, str):
@@ -1202,6 +1205,52 @@ def _edge_signature(edge: dict[str, Any]) -> str:
     }
     return json.dumps(
         [edge["kind"], edge["in"], edge["out"], payload],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def card_cache_signature(card: dict[str, Any]) -> str:
+    """Version-independent digest of a card state for the embedding cache."""
+    raw = _content_signature(card).encode("utf-8", "surrogatepass")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def endpoint_signatures(
+    cards: dict[str, dict[str, Any]],
+) -> dict[str, tuple[str, str]]:
+    """Map record id to (canonical id, content digest) for edge signatures."""
+    return {
+        record: (card.get("canonical_id") or record, card_cache_signature(card))
+        for record, card in cards.items()
+    }
+
+
+def edge_cache_signature(
+    edge: dict[str, Any], endpoints: dict[str, tuple[str, str]]
+) -> str:
+    """Version-independent edge signature for the embedding cache.
+
+    Endpoints are named by canonical identity plus content, so the same relation
+    between the same object states hits the cache even though record ids carry
+    the platform version.
+    """
+
+    def endpoint(record: str) -> str:
+        item = endpoints.get(record)
+        if item is None:
+            return f"?{record}"
+        canonical, digest = item
+        return f"{canonical}:{digest}"
+
+    payload = {
+        key: value
+        for key, value in edge.items()
+        if key not in {"kind", "in", "out", "version", "versions", "text", "key"}
+    }
+    return json.dumps(
+        [edge["kind"], endpoint(edge["in"]), endpoint(edge["out"]), payload],
         sort_keys=True,
         ensure_ascii=False,
         default=str,
