@@ -81,7 +81,10 @@ embedded-клиент работает только через `.execute()`.
    «см. также»; `lowercase, snowball(russian)`.
 2. `card_keys_fts` — `keys`: русские и английские имена, пути `Тип.Метод`.
 3. `card_words_fts` — `name_words`: русское CamelCase-имя, разбитое на слова.
-4. `card_trigram_fts` — `keys` с `ngram(3,4)`: частичные имена и опечатки.
+4. `card_trigram_fts` — `keys_trigram` (склеенные ключи) с `ngram(3,4)`:
+   частичные имена и опечатки. Отдельное поле обязательно: SurrealDB не
+   выбирает ngram-индекс, если на одном поле два FULLTEXT-индекса — побеждает
+   словарный, и частичный поиск молча перестаёт работать (проверено).
 5. `card_syntax_fts` — `syntax`: поиск по форме вызова.
 6. `card_code` — `code`: примеры.
 
@@ -140,7 +143,8 @@ ColBERT — в sidecar (memmap FP16), потому что SQL-движок не 
 8. Реранк `bge-reranker-v2-m3` по топ-40: 0.45 RRF + 0.55 cross-encoder.
 9. Группировка по `canonical_id`: у результата `versions`, `states`, `changed`.
 10. При недоступности сервиса эмбеддингов остаются точный и FTS-каналы;
-    деградация без ошибки. Пустой результат — подсказки по `similarity::fuzzy`.
+    деградация без ошибки. Пустой результат — подсказки: сначала триграммы
+    (`keys_trigram`), и только если они пусты — `similarity::fuzzy` по именам.
 
 ## 6. MCP
 
@@ -163,8 +167,9 @@ Dockerfile: `extractor` (сборка `html-parser`), `python-deps` (пакет 
 
 ## 8. Осталось
 
-- [ ] Золотой набор запросов + recall@k / MRR / nDCG@10, команда `eval`: сейчас
-      веса каналов выбраны по замерам, а не по метрике.
+- [x] Золотой набор (`eval/golden.json`, 39 запросов с тегами) и команда
+      `eval` (MRR@k, hit@1/5/k, nDCG@k, латентность, порог `--fail-under-mrr`).
+      Числа на полной базе ещё не сняты.
 - [ ] Замер латентности `search`/`object` на полной базе (после прогрева HNSW).
 - [ ] Публикация репозитория и образа `ghcr.io/grevinden/platform-help`.
 - [x] Вендоринг экстрактора, Dockerfile, README, LICENSE, NOTICE, CI.

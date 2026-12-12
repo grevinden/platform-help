@@ -1,0 +1,52 @@
+{
+  "description": "Золотой набор: вопрос разработчика -> объект(ы) справки, которые обязаны попасть в топ. Имена и типы сверены с корпусом 8.3.27.2490 и с переименованиями 8.3.10/8.3.18.",
+  "queries": [
+    {"id": "name-tablevalues", "query": "ТаблицаЗначений", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "name-queryresult", "query": "РезультатЗапроса", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "РезультатЗапроса"}]},
+    {"id": "name-spreadsheet", "query": "ТабличныйДокумент", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "ТабличныйДокумент"}]},
+    {"id": "name-formattedstring", "query": "ФорматированнаяСтрока", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "ФорматированнаяСтрока"}]},
+    {"id": "name-map", "query": "Соответствие", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "Соответствие"}]},
+    {"id": "name-structure", "query": "Структура", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "Структура"}]},
+    {"id": "name-array", "query": "Массив", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "Массив"}]},
+    {"id": "name-query", "query": "Запрос", "kind": "type", "tags": ["name", "type"], "expect": [{"name": "Запрос"}]},
+
+    {"id": "words-tablevalues", "query": "таблица значений", "kind": "type", "tags": ["words"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "words-queryresult", "query": "результат запроса", "kind": "type", "tags": ["words"], "expect": [{"name": "РезультатЗапроса"}]},
+    {"id": "words-spreadsheet", "query": "табличный документ", "kind": "type", "tags": ["words"], "expect": [{"name": "ТабличныйДокумент"}]},
+    {"id": "words-formattedstring", "query": "форматированная строка", "kind": "type", "tags": ["words"], "expect": [{"name": "ФорматированнаяСтрока"}]},
+
+    {"id": "english-tablevalues", "query": "ValueTable", "tags": ["english"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "english-spreadsheet", "query": "SpreadsheetDocument", "tags": ["english"], "expect": [{"name": "ТабличныйДокумент"}]},
+    {"id": "english-queryresult", "query": "QueryResult", "tags": ["english"], "expect": [{"name": "РезультатЗапроса"}]},
+    {"id": "english-formattedstring", "query": "FormattedString", "tags": ["english"], "expect": [{"name": "ФорматированнаяСтрока"}]},
+
+    {"id": "func-currentdate", "query": "ТекущаяДата", "kind": "global_function", "tags": ["name", "function"], "expect": [{"name": "ТекущаяДата"}]},
+    {"id": "func-currentdate-words", "query": "текущая дата", "kind": "global_function", "tags": ["words", "function"], "expect": [{"name": "ТекущаяДата"}]},
+    {"id": "func-valueisfilled", "query": "ЗначениеЗаполнено", "kind": "global_function", "tags": ["name", "function"], "expect": [{"name": "ЗначениеЗаполнено"}]},
+    {"id": "func-strfind", "query": "СтрНайти", "kind": "global_function", "tags": ["name", "function"], "expect": [{"name": "СтрНайти"}]},
+    {"id": "func-connectionstring", "query": "СтрокаСоединенияИнформационнойБазы", "kind": "global_function", "tags": ["name", "function"], "expect": [{"name": "СтрокаСоединенияИнформационнойБазы"}]},
+    {"id": "func-strfind-english", "query": "StrFind", "tags": ["english", "function"], "expect": [{"name": "СтрНайти"}]},
+
+    {"id": "semantic-mask", "query": "как сравнить значение с шаблоном по маске", "tags": ["semantic"], "expect": [{"name": "Подобно"}]},
+    {"id": "semantic-tablevalues", "query": "двумерная таблица с колонками для промежуточных вычислений", "tags": ["semantic"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "semantic-map", "query": "ассоциативный массив ключ значение", "tags": ["semantic"], "expect": [{"name": "Соответствие"}]},
+    {"id": "semantic-array", "query": "коллекция значений с доступом по индексу", "tags": ["semantic"], "expect": [{"name": "Массив"}]},
+    {"id": "semantic-spreadsheet", "query": "документ для вывода таблиц и рисунков на печать", "tags": ["semantic"], "expect": [{"name": "ТабличныйДокумент"}]},
+
+    {"id": "typo-tablevalues", "query": "таблица знчений", "tags": ["typo"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "typo-valueisfilled", "query": "ЗначениеЗаполнен", "tags": ["typo"], "expect": [{"name": "ЗначениеЗаполнено"}]},
+    {"id": "typo-spreadsheet", "query": "ТабличыйДокумент", "tags": ["typo"], "expect": [{"name": "ТабличныйДокумент"}]},
+    {"id": "typo-queryresult", "query": "результат запрса", "tags": ["typo"], "expect": [{"name": "РезультатЗапроса"}]},
+
+    {"id": "rename-transparent", "query": "ПрозрачныйФон", "kind": "property", "tags": ["rename"], "expect": [{"name": "Прозрачный"}]},
+    {"id": "rename-chartorientation", "query": "ОриентацияМетокДиаграммы", "kind": "type", "tags": ["rename"], "expect": [{"name": "ОриентацияПодписейДиаграммы"}]},
+    {"id": "rename-sendreport", "query": "ОтправлятьОчет", "kind": "property", "tags": ["rename"], "expect": [{"name": "ОтправлятьОтчет"}]},
+
+    {"id": "syntax-newarray", "query": "Новый Массив", "tags": ["syntax"], "expect": [{"name": "Массив"}]},
+    {"id": "syntax-newtablevalues", "query": "Новый ТаблицаЗначений", "tags": ["syntax"], "expect": [{"name": "ТаблицаЗначений"}]},
+    {"id": "syntax-tablevalues-add", "query": "ТаблицаЗначений.Добавить", "kind": "method", "tags": ["syntax", "method"], "expect": [{"name": "Добавить", "type": "ТаблицаЗначений"}]},
+    {"id": "syntax-spreadsheet-put", "query": "ТабличныйДокумент.Вывести", "kind": "method", "tags": ["syntax", "method"], "expect": [{"name": "Вывести", "type": "ТабличныйДокумент"}]},
+
+    {"id": "method-add-row", "query": "добавить строку в таблицу значений", "tags": ["semantic", "method"], "expect": [{"name": "Добавить", "type": "ТаблицаЗначений"}]}
+  ]
+}

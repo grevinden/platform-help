@@ -10,6 +10,7 @@ one answer shows the object in every indexed platform version at once.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -84,6 +85,75 @@ def _version_key(version: str) -> tuple[int, ...]:
         return tuple(int(part) for part in version.split("."))
     except (AttributeError, ValueError):
         return (9999,)
+
+
+_READ_ONLY_STARTS = {"select", "info", "show", "return"}
+_MUTATIONS = {
+    "insert",
+    "update",
+    "upsert",
+    "delete",
+    "create",
+    "define",
+    "remove",
+    "relate",
+    "alter",
+    "rebuild",
+    "kill",
+    "begin",
+    "commit",
+    "cancel",
+    "live",
+    "use",
+    "access",
+    "option",
+    "sleep",
+}
+_SIDE_EFFECT_PREFIXES = ("http::", "surreal::")
+_STRINGS = (
+    re.compile(r"'(?:[^'\\]|\\.)*'", re.S),
+    re.compile(r'"(?:[^"\\]|\\.)*"', re.S),
+    re.compile(r"`(?:[^`\\]|\\.)*`", re.S),
+)
+_COMMENTS = (
+    re.compile(r"--[^\n]*"),
+    re.compile(r"//[^\n]*"),
+    re.compile(r"/\*.*?\*/", re.S),
+)
+
+
+def _strip_literals(query: str) -> str:
+    text = query
+    for pattern in _STRINGS + _COMMENTS:
+        text = pattern.sub(" ", text)
+    return text.lower()
+
+
+def ensure_read_only(query: str) -> str:
+    """Reject anything that can change the database or reach the network.
+
+    The MCP ``sql`` tool is advertised as read-only, so the check must hold for
+    multi-statement scripts and for mutations hidden inside subqueries, not just
+    for the first word of the query.
+    """
+    text = (query or "").strip()
+    if not text:
+        raise ValueError("empty query")
+    body = text[:-1].rstrip() if text.endswith(";") else text
+    if ";" in body:
+        raise ValueError("only one read-only statement is allowed")
+    script = _strip_literals(body).strip()
+    first = script.split(None, 1)[0].rstrip("(") if script else ""
+    if first not in _READ_ONLY_STARTS:
+        raise ValueError("only SELECT/INFO/SHOW/RETURN queries are allowed")
+    words = set(re.findall(r"[a-z_][a-z0-9_]*", script))
+    forbidden = sorted(words & _MUTATIONS)
+    if forbidden:
+        raise ValueError(f"read-only query only, found: {', '.join(forbidden)}")
+    for prefix in _SIDE_EFFECT_PREFIXES:
+        if prefix in script:
+            raise ValueError(f"read-only query only, {prefix} is disabled")
+    return text
 
 
 @dataclass
@@ -251,7 +321,7 @@ class Searcher:
         channels["text"] = self._fts("search_text", "card_text", query)
         channels["syntax"] = self._fts("syntax", "card_syntax_fts", query)
         try:
-            channels["trigram"] = self._fts("keys", "card_trigram_fts", query, limit=40)
+            channels["trigram"] = self._fts("keys_trigram", "card_trigram_fts", query, limit=40)
         except Exception as exc:
             log.debug("trigram channel: %s", exc)
             channels["trigram"] = []
@@ -498,6 +568,20 @@ class Searcher:
             }
 
     def _suggest(self, query: str, limit: int = 5) -> list[str]:
+        """Near misses: trigrams first, fuzzy names only when the index misses."""
+        try:
+            rows = execute(
+                self.db,
+                "SELECT name, search::score(1) AS score FROM card "
+                "WHERE keys_trigram @1@ $q ORDER BY score DESC LIMIT $k",
+                {"q": query, "k": limit},
+            )
+            names = [row["name"] for row in (rows[0] if rows else []) if row.get("name")]
+        except Exception as exc:
+            log.debug("suggestions via trigrams: %s", exc)
+            names = []
+        if names:
+            return names
         try:
             rows = execute(
                 self.db,
@@ -821,9 +905,7 @@ class Searcher:
             return {"query": query, "edges": found[:limit]}
 
     def sql(self, query: str, params: dict[str, Any] | None = None) -> Any:
-        lowered = query.lstrip().lower()
-        if not lowered.startswith(("select", "info", "return", "show", "let")):
-            raise ValueError("only read-only queries are allowed")
+        query = ensure_read_only(query)
         with self._lock:
             return _plain(execute(self.db, query, params))
 

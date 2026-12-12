@@ -37,6 +37,7 @@ DEFINE FIELD examples ON card TYPE array<object> FLEXIBLE;
 DEFINE FIELD code ON card TYPE option<string>;
 DEFINE FIELD owner ON card TYPE option<string>;
 DEFINE FIELD keys ON card TYPE array<string>;
+DEFINE FIELD keys_trigram ON card TYPE option<string>;
 DEFINE FIELD search_text ON card TYPE string;
 DEFINE FIELD embedding_text ON card TYPE string;
 DEFINE FIELD title_text ON card TYPE string;
@@ -157,7 +158,7 @@ DEFINE INDEX card_canonical ON card FIELDS canonical_id;
 DEFINE INDEX card_text ON card FIELDS search_text FULLTEXT ANALYZER text_ru BM25 HIGHLIGHTS;
 DEFINE INDEX card_keys_fts ON card FIELDS keys FULLTEXT ANALYZER ident BM25 HIGHLIGHTS;
 DEFINE INDEX card_words_fts ON card FIELDS name_words FULLTEXT ANALYZER text_ru BM25 HIGHLIGHTS;
-DEFINE INDEX card_trigram_fts ON card FIELDS keys FULLTEXT ANALYZER trigram BM25 HIGHLIGHTS;
+DEFINE INDEX card_trigram_fts ON card FIELDS keys_trigram FULLTEXT ANALYZER trigram BM25 HIGHLIGHTS;
 DEFINE INDEX card_syntax_fts ON card FIELDS syntax FULLTEXT ANALYZER ident BM25 HIGHLIGHTS;
 DEFINE INDEX card_code ON card FIELDS code FULLTEXT ANALYZER code BM25 HIGHLIGHTS;
 DEFINE INDEX card_vec_hnsw ON card FIELDS embedding HNSW DIMENSION 1024 DIST COSINE TYPE F32 EFC 200 M 16;
@@ -250,6 +251,8 @@ def prepare_card(card: dict[str, Any]) -> dict[str, Any]:
     row = {**_CARD_DEFAULTS, **card}
     if not row.get("versions"):
         row["versions"] = [row["version"]] if row.get("version") else []
+    if not row.get("keys_trigram"):
+        row["keys_trigram"] = " ".join(str(key) for key in row.get("keys") or [])
     row["id"] = RecordID("card", card["id"])
     return row
 

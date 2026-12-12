@@ -6,8 +6,10 @@ import argparse
 import json
 import logging
 import sys
+from pathlib import Path
 
 from .build import DEFAULT_EMBED_URL, DEFAULT_EXTRACTOR, build
+from .evaluate import DEFAULT_GOLDEN, evaluate, load_cases
 from .search import Searcher
 from .server import create_server
 
@@ -70,6 +72,31 @@ def _stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval(args: argparse.Namespace) -> int:
+    searcher = Searcher(
+        args.db,
+        args.sidecar,
+        embed_url=args.embed_url,
+        rerank=not args.no_rerank,
+    )
+    try:
+        cases = load_cases(args.golden)
+        report = evaluate(searcher, cases, limit=args.limit, pool=args.pool)
+    finally:
+        searcher.close()
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    print(text)
+    summary = report.get("summary") or {}
+    if args.fail_under_mrr is not None and summary.get("mrr@k", 0.0) < args.fail_under_mrr:
+        logging.getLogger("platform_help").error(
+            "mrr@%s %.4f below %.4f", args.limit, summary.get("mrr@k", 0.0), args.fail_under_mrr
+        )
+        return 1
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         prog="platform-help",
@@ -118,6 +145,18 @@ def parser() -> argparse.ArgumentParser:
     stats_cmd.add_argument("--db", required=True)
     stats_cmd.add_argument("--sidecar", required=True)
     stats_cmd.set_defaults(func=_stats)
+
+    eval_cmd = sub.add_parser("eval", help="прогнать золотой набор запросов и посчитать метрики")
+    eval_cmd.add_argument("--db", required=True)
+    eval_cmd.add_argument("--sidecar", required=True)
+    eval_cmd.add_argument("--golden", default=str(DEFAULT_GOLDEN), help="JSON с золотым набором")
+    eval_cmd.add_argument("--limit", type=int, default=10, help="k для метрик")
+    eval_cmd.add_argument("--pool", type=int, default=50, help="сколько результатов запрашивать")
+    eval_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
+    eval_cmd.add_argument("--no-rerank", action="store_true")
+    eval_cmd.add_argument("--output", default=None, help="куда сохранить отчёт JSON")
+    eval_cmd.add_argument("--fail-under-mrr", type=float, default=None, help="порог mrr@k")
+    eval_cmd.set_defaults(func=_eval)
     return root
 
 
