@@ -19,8 +19,9 @@ from typing import Any
 
 from .search import Searcher
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GOLDEN = REPO_ROOT / "eval" / "golden.json"
+# The golden set ships inside the package so that the eval command also works
+# from an installed wheel or the container, where the repository is absent.
+DEFAULT_GOLDEN = Path(__file__).with_name("golden.json")
 
 
 def _norm(name: str | None) -> str:

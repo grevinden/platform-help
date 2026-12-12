@@ -120,7 +120,10 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
         Пример: SELECT name, syntax FROM card WHERE kind = 'method' AND version = '8.3.27.2490' LIMIT 5.
         """
-        return searcher.sql(query)
+        try:
+            return searcher.sql(query)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
     @mcp.resource("help://stats")
     def stats_resource() -> dict[str, Any]:

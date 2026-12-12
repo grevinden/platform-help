@@ -145,3 +145,11 @@ def test_load_cases_rejects_empty_expectations(tmp_path) -> None:
     path.write_text(json.dumps({"queries": [{"query": "а", "expect": []}]}), encoding="utf-8")
     with pytest.raises(ValueError):
         load_cases(path)
+
+def test_packaged_golden_set_is_valid() -> None:
+    from platform_help.evaluate import DEFAULT_GOLDEN
+
+    cases = load_cases(DEFAULT_GOLDEN)
+    assert len(cases) >= 30
+    assert len({case.id for case in cases}) == len(cases)
+    assert all(case.expect for case in cases)

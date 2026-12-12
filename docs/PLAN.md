@@ -167,7 +167,7 @@ Dockerfile: `extractor` (сборка `html-parser`), `python-deps` (пакет 
 
 ## 8. Осталось
 
-- [x] Золотой набор (`eval/golden.json`, 39 запросов с тегами) и команда
+- [x] Золотой набор (`src/platform_help/golden.json`, 39 запросов с тегами) и команда
       `eval` (MRR@k, hit@1/5/k, nDCG@k, латентность, порог `--fail-under-mrr`).
       Числа на полной базе ещё не сняты.
 - [ ] Замер латентности `search`/`object` на полной базе (после прогрева HNSW).
