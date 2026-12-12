@@ -1,0 +1,29 @@
+platform-help — notices
+=======================
+
+Code
+----
+
+The source code of this project is licensed under the MIT license; the license
+text is in `LICENSE`.
+
+`vendor/html-parser` is a vendored copy of the `html-parser` binary from
+bsl-analyzer, commit 3c7a01db89482e226dfe63540c73026c2108ae1c, MIT license
+(`vendor/html-parser/LICENSE-MIT`). It extracts the help corpus from the
+`shcntx_ru.hbk` / `shlang_ru.hbk` archives. Only that crate is vendored; the
+rest of bsl-analyzer is not part of this repository.
+
+Content
+-------
+
+The help archives are distributed with 1C:Enterprise and their text belongs to
+ООО «1С-Софт» («1C-Soft» LLC). The database built by this project and the
+published container image contain a structured extract of that help:
+descriptions, parameter descriptions and code examples are 1C's copyrighted
+expression, reproduced under the practical assumption that it is necessary for
+interoperability with the platform and is not redistributed as a standalone
+documentation product. Interface facts — type and member names, signatures,
+parameter lists, return types, availability and minimum platform versions —
+are treated as factual information about the platform API.
+
+This project is not affiliated with or endorsed by 1C.

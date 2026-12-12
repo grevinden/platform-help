@@ -1,0 +1,14 @@
+.venv
+.git
+.gitignore
+.buildlog
+.idea
+.pytest_cache
+__pycache__
+*.pyc
+corpora
+platform-help
+data/corpora
+docs
+tests
+.github
