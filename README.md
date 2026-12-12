@@ -62,6 +62,34 @@ docker run --rm -i ghcr.io/grevinden/platform-help:8.3.27.2490 stdio
 }
 ```
 
+## Готовые данные
+
+Собранные база, sidecar и тома данных лежат в
+[Releases](https://github.com/grevinden/platform-help/releases) — тег
+`data-<новейшая версия>`. Файлы больше 1,9 GiB разрезаны на части, рядом
+`SHA256SUMS.txt`.
+
+| Файл | Что внутри | Куда класть |
+|---|---|---|
+| `platform-help-db.tar.zst` | SurrealDB: карточки, рёбра, плотные векторы | `PLATFORM_HELP_DB` (`/data/db`) |
+| `platform-help-sidecar.tar.zst` | ColBERT FP16 и разреженные векторы | `PLATFORM_HELP_SIDECAR` (`/data/sidecar`) |
+| `platform-help-data-<версия>.tar.zst` | корпус версии и `embeddings.db` со всеми её векторами | `data/containers/<версия>` |
+
+```sh
+cat platform-help-sidecar.tar.zst.part-* > platform-help-sidecar.tar.zst
+sha256sum -c SHA256SUMS.txt
+tar --zstd -xf platform-help-sidecar.tar.zst
+```
+
+Томов достаточно, чтобы собрать любой набор версий без сервиса эмбеддингов:
+
+```sh
+platform-help build --offline \
+  --data data/containers/8.3.10.2772 \
+  --data data/containers/8.3.18.1959 \
+  --db data/db --sidecar data/sidecar
+```
+
 ## Инструменты
 
 | Инструмент | Что делает |
