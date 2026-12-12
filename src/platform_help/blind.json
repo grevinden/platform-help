@@ -1,0 +1,277 @@
+{
+  "description": "Слепой набор: вопросы, ответы на которые дал Напарник 1С:EDT по документации платформы (mcp__knowledge-hub__Search_Documentation), а не по памяти. Вопросы задавались до просмотра выдачи platform-help, поэтому набор не подогнан под наши каналы и тексты. Прогон: eval --golden src/platform_help/blind.json.",
+  "queries": [
+    {
+      "id": "blind-cluster-model",
+      "query": "Какой тип описывает модель прогноза для кластерного анализа?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "МодельПрогнозаКластеризация"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-decisiontree-model",
+      "query": "Какой тип описывает модель прогноза дерева решений?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "МодельПрогнозаДеревоРешений"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-association-model",
+      "query": "Какой тип описывает модель прогноза поиска ассоциаций?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "МодельПрогнозаПоискАссоциаций"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-sequence-model",
+      "query": "Какой тип описывает модель прогноза поиска последовательностей?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "МодельПрогнозаПоискПоследовательностей"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-cluster",
+      "query": "Какой тип описывает рассчитанный кластер анализа данных?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "КластерАнализаДанных"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-decisiontree-node",
+      "query": "Какой тип описывает узел дерева решений?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "УзелДереваРешений"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-cluster-method",
+      "query": "Какой тип содержит варианты методов кластеризации?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "МетодКластеризации"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-sequence-template",
+      "query": "Какой тип описывает шаблон последовательности анализа данных?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "ШаблонПоследовательностиАнализаДанных"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-cluster-result",
+      "query": "Какой тип описывает результат анализа данных кластеризации?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "РезультатАнализаДанныхКластеризация"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-cluster-column-params",
+      "query": "Какой тип описывает параметры колонки кластерного анализа?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "ПараметрыКолонкиКластерногоАнализа"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-model-input-columns",
+      "query": "Какой тип описывает настройку входных колонок модели прогноза?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "НастройкаВходныхКолонокМоделиПрогноза"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-analysis-report-builder",
+      "query": "Какой тип в платформе описывает построитель отчета анализа данных?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "analysis-data"
+      ],
+      "expect": [
+        {
+          "name": "ПостроительОтчетаАнализаДанных"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-dcs-datasource",
+      "query": "Какой тип описывает внешний источник данных в системе компоновки данных?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "dcs"
+      ],
+      "expect": [
+        {
+          "name": "ИсточникДанныхСхемыКомпоновкиДанных"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-conditional-appearance",
+      "query": "Какой тип описывает условное оформление в отчете?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "dcs"
+      ],
+      "expect": [
+        {
+          "name": "УсловноеОформление"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-xml-reader",
+      "query": "Какой тип используется для чтения XML-документа?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "xml"
+      ],
+      "expect": [
+        {
+          "name": "ЧтениеXML"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-background-jobs",
+      "query": "Какой тип описывает менеджер фоновых заданий?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "infrastructure"
+      ],
+      "expect": [
+        {
+          "name": "МенеджерФоновыхЗаданий"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    },
+    {
+      "id": "blind-security-profile",
+      "query": "Какой тип описывает профиль безопасности?",
+      "kind": "type",
+      "tags": [
+        "blind",
+        "type",
+        "security"
+      ],
+      "expect": [
+        {
+          "name": "АдминистрированиеПрофильБезопасности"
+        }
+      ],
+      "source": "naparnik 1С:EDT 1.0.7, knowledge-hub Search_Documentation, 2026-12-12"
+    }
+  ]
+}

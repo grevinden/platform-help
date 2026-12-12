@@ -22,6 +22,9 @@ from .search import Searcher
 # The golden set ships inside the package so that the eval command also works
 # from an installed wheel or the container, where the repository is absent.
 DEFAULT_GOLDEN = Path(__file__).with_name("golden.json")
+# Questions answered by 1C:Naparnik from the platform documentation, asked
+# before the searcher saw them: a set no channel or text was tuned against.
+DEFAULT_BLIND = Path(__file__).with_name("blind.json")
 
 
 def _norm(name: str | None) -> str:

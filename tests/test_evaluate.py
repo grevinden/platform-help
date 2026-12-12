@@ -153,3 +153,12 @@ def test_packaged_golden_set_is_valid() -> None:
     assert len(cases) >= 30
     assert len({case.id for case in cases}) == len(cases)
     assert all(case.expect for case in cases)
+
+def test_packaged_blind_set_is_valid() -> None:
+    from platform_help.evaluate import DEFAULT_BLIND
+
+    cases = load_cases(DEFAULT_BLIND)
+    assert len(cases) >= 15
+    assert len({case.id for case in cases}) == len(cases)
+    assert all(case.expect for case in cases)
+    assert all("blind" in case.tags for case in cases)
