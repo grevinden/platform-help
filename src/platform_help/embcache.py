@@ -221,6 +221,8 @@ class EmbeddingCache:
             )
             self._keys.add(key)
         self.stored += 1
+        if self.stored % 128 == 0:
+            self.out.commit()
 
     def commit(self) -> None:
         if self.out is not None:
