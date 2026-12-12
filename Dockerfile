@@ -31,7 +31,6 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install .
 
 

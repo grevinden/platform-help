@@ -201,14 +201,16 @@ class Searcher:
 
     def _sparse(self, indices: list[int], values: list[float], limit: int = 120) -> list[str]:
         scores = self.sidecar.sparse_scores(indices, values)
-        cards = [
-            (score, record)
-            for record, score in scores.items()
-            if 0 <= record < len(self.sidecar.keys)
-            and not self.sidecar.keys[record].startswith("r")
-        ]
+        cards = []
+        for record, score in scores.items():
+            if not 0 <= record < len(self.sidecar.keys):
+                continue
+            key = self.sidecar.keys[record]
+            if key.startswith("r"):
+                continue
+            cards.append((score, key if key.startswith("card:") else f"card:{key}"))
         cards.sort(reverse=True)
-        return [self.sidecar.keys[record] for _, record in cards[:limit]]
+        return [key for _, key in cards[:limit]]
 
     def _edge_channels(self, query: str, vector: list[float] | None) -> list[str]:
         """Search the edges themselves: the relation is a first-class object."""

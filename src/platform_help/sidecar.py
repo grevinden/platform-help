@@ -103,7 +103,12 @@ class Sidecar:
         self.offsets: list[tuple[int, int]] = meta["offsets"]
         self.records: int = meta["records"]
         self.tokens: int = meta["tokens"]
-        self.index: dict[str, int] = {key: i for i, key in enumerate(self.keys)}
+        self.index: dict[str, int] = {}
+        for position, key in enumerate(self.keys):
+            self.index[key] = position
+            # Cards are written without the table prefix; queries use full ids.
+            if not key.startswith(("card:", "r")):
+                self.index.setdefault(f"card:{key}", position)
         self._matrix = (
             np.memmap(
                 self.directory / "colbert.f16",
