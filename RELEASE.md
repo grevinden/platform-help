@@ -60,7 +60,8 @@
 
 ### Вариант A. Готовый образ (самый быстрый)
 
-Нужны Docker и доступ к ghcr (публичный образ, логин не требуется для чтения).
+Нужны Docker и доступ к ghcr. Если пакет приватный, сначала выполните
+`docker login ghcr.io` (токен с `read:packages`).
 
 ```sh
 docker pull ghcr.io/grevinden/platform-help:8.3.27.2490
