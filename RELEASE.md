@@ -191,9 +191,11 @@ platform-help eval --db data/db --sidecar data/sidecar \
 5. Опубликуйте данные: `TAG=data-<новейшая версия> scripts/publish-data.sh`.
    Скрипт сам нарежет архивы, посчитает `SHA256SUMS.txt` и загрузит ассеты
    в GitHub Release.
-6. Соберите и опубликуйте образы:
+6. Соберите и опубликуйте образы. Для `docker push` нужен токен со scope
+   `write:packages` (токена `gh auth token` с `repo`/`workflow` недостаточно):
 
    ```sh
+   printf '%s' "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
    docker build -f Dockerfile.data \
      -t ghcr.io/grevinden/platform-help-data:<версия> data/containers/<версия>
    docker push ghcr.io/grevinden/platform-help-data:<версия>
