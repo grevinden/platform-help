@@ -174,6 +174,7 @@ class Searcher:
         embed_url: str | None = None,
         rerank: bool = True,
         limit_pool: int = 400,
+        rerank_pool: int = 40,
     ) -> None:
         self.db_path = Path(db_path)
         self.db = connect(self.db_path)
@@ -181,6 +182,7 @@ class Searcher:
         self.embed = EmbeddingService(embed_url) if embed_url else None
         self.rerank_enabled = rerank
         self.limit_pool = limit_pool
+        self.rerank_pool = rerank_pool
         self.manifest = read_manifest(self.db) or {}
         self.versions: list[str] = [
             item["version"] for item in self.manifest.get("versions") or []
@@ -404,7 +406,7 @@ class Searcher:
     def _rerank(self, query: str, hits: dict[str, Hit]) -> None:
         if not (self.rerank_enabled and self.embed):
             return
-        pool = sorted(hits.values(), key=lambda hit: -hit.score)[:40]
+        pool = sorted(hits.values(), key=lambda hit: -hit.score)[: self.rerank_pool]
         if not pool:
             return
         rows = self._load_cards([hit.id for hit in pool])
