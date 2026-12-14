@@ -60,8 +60,12 @@
 
 ### Вариант A. Готовый образ (самый быстрый)
 
-Нужны Docker и доступ к ghcr. Если пакет приватный, сначала выполните
-`docker login ghcr.io` (токен с `read:packages`).
+Нужны Docker и авторизация в ghcr: пакеты требуют логина, анонимный pull
+возвращает 401. Токен должен иметь scope `read:packages`:
+
+```sh
+echo "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
+```
 
 ```sh
 docker pull ghcr.io/grevinden/platform-help:8.3.27.2490
