@@ -174,7 +174,7 @@ class Searcher:
         embed_url: str | None = None,
         rerank: bool = True,
         limit_pool: int = 400,
-        rerank_pool: int = 40,
+        rerank_pool: int = 200,
     ) -> None:
         self.db_path = Path(db_path)
         self.db = connect(self.db_path)

@@ -68,6 +68,7 @@ def _serve(args: argparse.Namespace) -> int:
         args.sidecar,
         embed_url=args.embed_url,
         rerank=not args.no_rerank,
+        rerank_pool=args.rerank_pool,
     )
     mcp = create_server(searcher, name=args.name)
     try:
@@ -101,6 +102,7 @@ def _eval(args: argparse.Namespace) -> int:
         args.sidecar,
         embed_url=args.embed_url,
         rerank=not args.no_rerank,
+        rerank_pool=args.rerank_pool,
     )
     try:
         cases = load_cases(args.golden)
@@ -203,6 +205,12 @@ def parser() -> argparse.ArgumentParser:
     serve_cmd.add_argument("--name", default="platform-help")
     serve_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     serve_cmd.add_argument("--no-rerank", action="store_true")
+    serve_cmd.add_argument(
+        "--rerank-pool",
+        type=int,
+        default=200,
+        help="сколько кандидатов отдавать cross-encoder (по умолчанию 200)",
+    )
     serve_cmd.add_argument("--json-response", action="store_true")
     serve_cmd.set_defaults(func=_serve)
 
@@ -219,6 +227,12 @@ def parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument("--pool", type=int, default=50, help="сколько результатов запрашивать")
     eval_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     eval_cmd.add_argument("--no-rerank", action="store_true")
+    eval_cmd.add_argument(
+        "--rerank-pool",
+        type=int,
+        default=200,
+        help="сколько кандидатов отдавать cross-encoder (по умолчанию 200)",
+    )
     eval_cmd.add_argument("--output", default=None, help="куда сохранить отчёт JSON")
     eval_cmd.add_argument("--fail-under-mrr", type=float, default=None, help="порог mrr@k")
     eval_cmd.set_defaults(func=_eval)

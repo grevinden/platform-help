@@ -66,30 +66,8 @@ for archive in "$STAGE"/*.tar.zst; do
 done
 
 notes=$STAGE/../release-notes.md
-{
-    echo "Готовые данные platform-help $latest: собранный граф справки и все векторы."
-    echo
-    echo "| Файл | Что внутри |"
-    echo "|---|---|"
-    echo "| platform-help-db.tar.zst | SurrealDB: карточки, рёбра, плотные векторы |"
-    echo "| platform-help-sidecar.tar.zst | ColBERT FP16 и разреженные векторы |"
-    for version in $versions; do
-        echo "| platform-help-data-$version.tar.zst | том данных $version: корпус + embeddings.db |"
-    done
-    echo
-    echo "Файлы больше 1.9 GiB разрезаны на части: имя.tar.zst.part-00, -01, ..."
-    echo
-    echo '```sh'
-    echo "cat platform-help-sidecar.tar.zst.part-* > platform-help-sidecar.tar.zst"
-    echo "sha256sum -c SHA256SUMS.txt"
-    echo "tar --zstd -xf platform-help-sidecar.tar.zst     # даёт каталог sidecar/"
-    echo '```'
-    echo
-    echo "db/ и sidecar/ кладут туда, на что указывают PLATFORM_HELP_DB и"
-    echo "PLATFORM_HELP_SIDECAR. Тома данных раскладывают в data/containers/: из"
-    echo "них platform-help build --offline --data … собирает любую комбинацию"
-    echo "версий без обращения к сервису эмбеддингов."
-} > "$notes"
+# The full user guide lives in RELEASE.md; ship it as the release body and asset.
+cp "$STAGE/../RELEASE.md" "$notes"
 
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
     echo "release $TAG already exists, uploading into it"
@@ -97,7 +75,7 @@ else
     gh release create "$TAG" --repo "$REPO" --title "Данные $latest" --notes-file "$notes"
 fi
 
-for file in "$STAGE"/*; do
+for file in "$STAGE"/* "$STAGE/../RELEASE.md"; do
     echo "uploading $(basename "$file")"
     gh release upload "$TAG" --repo "$REPO" --clobber "$file"
 done

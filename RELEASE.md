@@ -1,0 +1,217 @@
+# platform-help — справка платформы 1С как граф с гибридным поиском и MCP
+
+Это поставка проекта `grevinden/platform-help`. Ниже — что это, зачем оно агенту,
+как установить, как пользоваться и как добавлять новые версии платформы.
+
+## 1. Зачем это нужно и чем решение лучше «просто текста справки»
+
+`platform-help` превращает справку платформы 1С:Предприятие 8 в **граф объектов**
+с гибридным поиском и MCP-сервером. В одной базе лежат сразу несколько версий
+платформы (сейчас 8.3.10.2772, 8.3.18.1959, 8.3.27.2490); один вызов инструмента
+возвращает всё окружение объекта и его историю.
+
+Плюсы для агента и разработчика:
+
+* **Один объект целиком, а не кусок страницы.** `object` отдаёт сигнатуру,
+  параметры, типы, членов владельца, примеры, «см. также» и историю по версиям.
+  Агенту не нужно собирать ответ из нескольких запросов.
+* **Тексты статей внутри карточки.** Тип несёт описание, примечания, примеры и
+  see_also из статьи справки; примеры — отдельные карточки. Поиск находит тип
+  по смысловому описанию, а не только по имени.
+* **Настоящая мультиверсионность.** Идентичная карточка хранится один раз и
+  имеет `versions[]`. Разные состояния связаны рёбрами `version_of` с
+  `from_version`, `to_version`, `changed`, `fields`, `similarity`. Переименование
+  — алиас `aka` в одной личности, а не два разных объекта. Можно посмотреть,
+  как метод изменился: например, `object("Прозрачный")` показывает
+  `ПрозрачныйФон` в 8.3.10/8.3.18 и `Прозрачный` в 8.3.27.
+* **Качество поиска проверено.** Golden-набор: MRR@10 0.8718, hit@1 0.8718.
+  Слепой набор (17 вопросов 1С:Напарника, зафиксирован до прогона): при пуле
+  реранка 200 — MRR@10 0.7917, hit@5 0.9412, hit@10 1.0. Пул 200 выбран
+  по умолчанию; 400 не даёт прироста. Поиск состоит из 6 каналов: точное имя,
+  FTS, плотные HNSW+DISKANN, sparse bge-m3, ColBERT MaxSim, реранк
+  cross-encoder; слияние RRF + графовый буст.
+* **Воспроизводимость без сервиса.** Готовые тома версий содержат все векторы;
+  сборка из них (`--offline`) даёт те же cardinality и результаты. Проверено
+  сравнением: 44 363 карточки, 219 553 текста sidecar, `RESULT: identical`.
+* **Деградация без поломки.** Если сервис эмбеддингов недоступен, поиск
+  продолжает работать на точном и полнотекстовых каналах.
+* **Локально и без внешней БД.** SurrealDB embedded (`surrealkv://`), ColBERT
+  FP16 и sparse CSR в бинарном sidecar; MCP на официальном SDK, streamable HTTP
+  и stdio, без UI.
+
+## 2. Что поставляется
+
+1. **Код** в репозитории `grevinden/platform-help`, ветка `main`.
+2. **Данные** в GitHub Release `data-8.3.27.2490`:
+   * `platform-help-db.tar.zst` — SurrealDB: карточки, рёбра, плотные векторы;
+   * `platform-help-sidecar.tar.zst` — ColBERT FP16 и разреженные векторы;
+   * `platform-help-data-<версия>.tar.zst` — по одному тому на версию
+     (корпус + `embeddings.db`);
+   * `SHA256SUMS.txt` — контрольные суммы архивов и их частей.
+3. **Docker-образы** в ghcr:
+   * `ghcr.io/grevinden/platform-help:<версия>` — готовый MCP-сервер с базой;
+   * `ghcr.io/grevinden/platform-help-data:<версия>` — том данных версии.
+
+Файлы больше 1,9 GiB разрезаны на части `*.part-00`, `part-01`, … — GitHub
+не принимает ассеты от 2 GiB. `SHA256SUMS.txt` покрывает и части, и собранный
+архив.
+
+## 3. Установка
+
+### Вариант A. Готовый образ (самый быстрый)
+
+Нужны Docker и доступ к ghcr (публичный образ, логин не требуется для чтения).
+
+```sh
+docker pull ghcr.io/grevinden/platform-help:8.3.27.2490
+docker run --rm -p 8000:8000 ghcr.io/grevinden/platform-help:8.3.27.2490
+```
+
+MCP доступен по `http://localhost:8000/mcp` (streamable HTTP). Для stdio:
+
+```sh
+docker run --rm -i ghcr.io/grevinden/platform-help:8.3.27.2490 stdio
+```
+
+Пример конфигурации клиента:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "platform-help": {
+        "type": "remote",
+        "url": "http://localhost:8000/mcp"
+      }
+    }
+  }
+}
+```
+
+### Вариант B. Из исходников + готовые данные из релиза
+
+```sh
+git clone https://github.com/grevinden/platform-help.git
+cd platform-help
+python -m venv .venv
+.venv/bin/pip install -e . --group dev
+```
+
+Скачайте из релиза `platform-help-db.tar.zst.part-*`,
+`platform-help-sidecar.tar.zst.part-*` и `SHA256SUMS.txt`, затем:
+
+```sh
+cat platform-help-db.tar.zst.part-* > platform-help-db.tar.zst
+cat platform-help-sidecar.tar.zst.part-* > platform-help-sidecar.tar.zst
+sha256sum -c SHA256SUMS.txt
+mkdir -p data
+tar --zstd -xf platform-help-db.tar.zst -C data        # даёт data/db
+tar --zstd -xf platform-help-sidecar.tar.zst -C data   # даёт data/sidecar
+platform-help serve --db data/db --sidecar data/sidecar
+```
+
+Сервис эмбеддингов по умолчанию `http://192.168.1.99:60174`; адрес меняется
+флагом `--embed-url` или переменной `PLATFORM_HELP_EMBED_URL`. Без него поиск
+работает на лексических каналах.
+
+### Вариант C. Сборка из готовых томов без сервиса эмбеддингов
+
+Скачайте нужные `platform-help-data-<версия>.tar.zst.part-*`, соберите архивы,
+проверьте суммы и распакуйте в `data/containers/<версия>`. Затем:
+
+```sh
+platform-help build --offline \
+  --data data/containers/8.3.10.2772 \
+  --data data/containers/8.3.18.1959 \
+  --data data/containers/8.3.27.2490 \
+  --db data/db --sidecar data/sidecar
+```
+
+Полная пересборка из `.hbk` с нуля — около 80 минут и требует сервиса
+эмбеддингов; из томов — минуты и без сервиса.
+
+## 4. Как пользоваться
+
+MCP-инструменты:
+
+| Инструмент | Что делает |
+|---|---|
+| `search(query, limit=8, version=None, kind=None)` | Гибридный поиск; ответ сгруппирован по объектам, у каждого `versions`, `states`, `changed`. |
+| `object(name, version=None)` | Всё окружение объекта: сигнатура, параметры, типы, члены, примеры, связи, история. Имя можно `РегистрНакопления.Остатки`. |
+| `graph(mode, …)` | `neighbors` — соседи, `similar` — семантически близкие, `path` — путь, `edges` — поиск по тексту связей. |
+| `sql(query)` | Read-only SurrealQL к `card`, `manifest`, `synonym`, `relation_meta` и таблицам связей. |
+
+Ресурсы: `help://stats`, `help://versions`, `help://schema`, `help://relations`.
+
+Пример: «какие методы возвращают таблицу значений» — `graph(mode="edges",
+query="возвращает таблицу значений")`: ответом будут сами рёбра с типом
+результата, а не только карточки.
+
+Фильтр `version` необязателен: без него поиск идёт по всем версиям, а
+`object` берёт состояние из новейшей. Пул реранка по умолчанию 200,
+переопределяется `--rerank-pool` у `serve` и `eval`.
+
+Проверка качества:
+
+```sh
+platform-help eval --db data/db --sidecar data/sidecar --limit 10
+platform-help eval --db data/db --sidecar data/sidecar \
+  --golden src/platform_help/blind.json
+```
+
+## 5. Как добавлять новую версию платформы
+
+1. Подготовьте вход: `<root>/<версия>/shcntx_ru.hbk` и
+   `<root>/<версия>/shlang_ru.hbk`. Можно использовать готовые корпуса
+   `corpora/<версия>/platform_data.json.gz` — тогда `.hbk` не нужны.
+2. Пересоберите базу со всеми версиями (новая версия добавляется к старым, а не
+   вместо них):
+
+   ```sh
+   platform-help build --hbk-root /hbk \
+     --db data/db --sidecar data/sidecar \
+     --cache-out data/cache.db
+   # или из готовых корпусов:
+   platform-help build --reuse-corpora --corpus-root corpora \
+     --db data/db --sidecar data/sidecar
+   ```
+
+   Идентичные карточки попадут в `versions[]` существующих состояний;
+   изменённые состояния получат новые `version_of`-рёбра с полями
+   `from_version`, `to_version`, `changed`, `fields`, `similarity`.
+3. Нарежьте тома и проверьте, что сборка из них совпадает с эталоном:
+
+   ```sh
+   platform-help pack --db data/db --sidecar data/sidecar \
+     --corpora corpora --out data/containers
+   scripts/compare-builds.py --a <эталон>/db --b data/db \
+     --a-sidecar <эталон>/sidecar --b-sidecar data/sidecar
+   ```
+4. Прогоните `eval` на golden и blind наборах, зафиксируйте метрики.
+5. Опубликуйте данные: `TAG=data-<новейшая версия> scripts/publish-data.sh`.
+   Скрипт сам нарежет архивы, посчитает `SHA256SUMS.txt` и загрузит ассеты
+   в GitHub Release.
+6. Соберите и опубликуйте образы:
+
+   ```sh
+   docker build -f Dockerfile.data \
+     -t ghcr.io/grevinden/platform-help-data:<версия> data/containers/<версия>
+   docker push ghcr.io/grevinden/platform-help-data:<версия>
+   docker build \
+     --build-arg DATA_VERSION_1=<старая> \
+     --build-arg DATA_VERSION_2=<старая> \
+     --build-arg DATA_VERSION_3=<новая> \
+     -t ghcr.io/grevinden/platform-help:<новейшая> .
+   docker push ghcr.io/grevinden/platform-help:<новейшая>
+   ```
+
+   Для трёх и более версий добавьте `DATA_VERSION_4` и соответствующие
+   стадии/копирование в `Dockerfile` — пока в нём три слота.
+
+## 6. Устройство и лицензии
+
+* Граф: типы, методы, свойства, конструкторы, глобальные функции, примеры;
+  10 видов рёбер, у каждого текст, направление, вес и провенанс.
+* Хранилище: SurrealDB embedded; ColBERT FP16 и sparse CSR — в sidecar.
+* Лицензии: код MIT (`LICENSE`), `vendor/html-parser` MIT; тексты справки
+  принадлежат ООО «1С-Софт» (`NOTICE`). Проект не связан с 1С и не одобрен ею.
