@@ -17,5 +17,6 @@ FROM scratch
 ARG VERSION
 LABEL org.opencontainers.image.title="platform-help data" \
       org.opencontainers.image.description="8.3 platform help corpus and precomputed embeddings" \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/grevinden/platform-help"
 COPY . /data/

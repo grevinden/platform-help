@@ -54,6 +54,9 @@ COPY --from=extractor /build/target/release/html-parser /usr/local/bin/html-pars
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
+# Links the published package to this repository in ghcr.
+LABEL org.opencontainers.image.source="https://github.com/grevinden/platform-help"
+
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
