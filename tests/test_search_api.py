@@ -181,8 +181,23 @@ def test_object_version_note_when_state_missing(tmp_path):
         assert r["object"]["name"] == "ТаблицаЗначений"
         assert r["version_note"]["requested"] == "8.3.10.2772"
         assert "8.3.27.2490" in r["version_note"]["available_versions"]
+        assert "Запрошенная версия" in r["version_note"]["note"]
     finally:
         s.close()
+
+def test_search_version_miss_has_no_spelling_suggestions(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.search("ТаблицаЗначений", version="9.9.9")
+        assert r["results"] == []
+        assert r["suggestions"] == []
+        assert "версии" in r["hint"]
+    finally:
+        s.close()
+
 
 def test_bare_name_prefers_type_over_constructor(tmp_path):
     db_path = tmp_path / "db"
@@ -734,3 +749,43 @@ def test_search_limit_cap_has_explicit_note(tmp_path):
         assert miss["truncated"] is True and "50" in miss["note"]
     finally:
         s.close()
+
+def test_suggestions_skip_exact_query_and_rank_typo_candidates(monkeypatch):
+    searcher = object.__new__(Searcher)
+    searcher.db = object()
+
+    def fake_execute(_db, _sql, params=None):
+        q = str((params or {}).get("q", "")).lower().replace("ё", "е")
+        if q == "таблицазначений":
+            return [[{"name": "ТаблицаЗначений", "score": 1.0}, {"name": "ТаблицаЗначенийКолонки", "score": 0.5}]]
+        if q == "наитистроки":
+            return [[]]
+        if q in {"наи", "тис", "оки"}:
+            return [[{"name": "Золотистый", "score": 0.9}, {"name": "НайтиСтроки", "score": 0.5}]]
+        return [[]]
+
+    monkeypatch.setattr("platform_help.search.execute", fake_execute)
+    exact = searcher._suggest("ТаблицаЗначений")
+    assert exact and "ТаблицаЗначений" not in exact
+    typo = searcher._suggest("НаитиСтроки")
+    assert typo and typo[0] == "НайтиСтроки"
+
+
+def test_sql_quoted_cyrillic_alias_has_russian_error(monkeypatch):
+    import threading
+
+    import platform_help.search as mod
+
+    searcher = object.__new__(Searcher)
+    searcher.db = object()
+    searcher._lock = threading.RLock()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("Parse error: Unexpected token")
+
+    monkeypatch.setattr(mod, "execute", boom)
+    for query in ('SELECT name AS "имя" FROM card LIMIT 2', "SELECT name AS 'имя' FROM card LIMIT 2"):
+        result = searcher.sql(query)
+        assert result["ok"] is False
+        assert "backticks" in result["error_ru"]
+

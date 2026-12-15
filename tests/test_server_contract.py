@@ -328,3 +328,43 @@ def test_method_intent_loads_low_ranked_methods() -> None:
     searcher._rerank = lambda *a, **kw: None
     result = searcher.search("методы регистра накопления", limit=3)
     assert result["results"][0]["kind"] == "method"
+
+def test_search_cache_meta_follows_current_request_limit() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher._lock = __import__("threading").RLock()
+    searcher._miss_cache = {}
+    searcher._positive_cache = {}
+    searcher._collect = lambda query, **kw: (
+        {"r1": SimpleNamespace(id="r1", score=0.5, sources={"exact": 0.1})}, {},
+    )
+    searcher._load_cards = lambda ids: {
+        "r1": {
+            "id": "r1", "name": "НайтиСтроки", "kind": "method",
+            "canonical_id": "kn", "type_name": "ТаблицаЗначений",
+            "version": "8.3.27.2490", "versions": ["8.3.27.2490"],
+        }
+    }
+    searcher._group = lambda hits: [{"name": "НайтиСтроки", "kind": "method", "type_name": "ТаблицаЗначений"}]
+    searcher._apply_colbert = lambda *a, **kw: None
+    searcher._graph_boost = lambda *a, **kw: None
+    searcher._rerank = lambda *a, **kw: None
+
+    first = searcher.search("поиск строк", limit=80000)
+    assert first["truncated"] is True and "limit=80000" in first["note"]
+    second = searcher.search("поиск строк", limit=50)
+    assert second["truncated"] is False and "note" not in second
+    third = searcher.search("поиск строк", limit=61)
+    assert third["truncated"] is True and "limit=61" in third["note"] and "80000" not in third["note"]
+
+    searcher._collect = lambda query, **kw: ({}, {})
+    searcher._suggest = lambda query, limit=5: []
+    miss1 = searcher.search("другой запрос без совпадений", limit=80000)
+    assert miss1["results"] == [] and "limit=80000" in miss1["note"]
+    miss2 = searcher.search("другой запрос без совпадений", limit=50)
+    assert miss2["results"] == [] and miss2["truncated"] is False and "note" not in miss2
+    miss3 = searcher.search("другой запрос без совпадений", limit=99)
+    assert "limit=99" in miss3["note"] and "80000" not in miss3["note"]
+
+    negative = searcher.search("поиск строк", limit=-5)
+    assert "limit=-5" in negative["hint"]

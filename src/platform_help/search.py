@@ -680,14 +680,17 @@ class Searcher:
         # Keep a bounded cache of negative lookups to avoid repeated expensive fallback work.
         if len(self._miss_cache) > 512:
             self._miss_cache.clear()
-        self._miss_cache[key] = payload
+        # Store a copy: callers (the public search wrapper) annotate their own
+        # answer with request-specific meta fields, which must not leak into
+        # later cache hits with a different limit.
+        self._miss_cache[key] = dict(payload)
         return payload
 
     def _remember_positive(self, key: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Fresh searches are expensive (embeddings + cross-encoder). Exact repeats are cheap.
         if len(self._positive_cache) > 256:
             self._positive_cache.clear()
-        self._positive_cache[key] = payload
+        self._positive_cache[key] = dict(payload)
         return payload
 
     @staticmethod
@@ -709,7 +712,7 @@ class Searcher:
             limit = max(0, min(int(limit), 50))
         except (TypeError, ValueError):
             limit = 10
-        truncated_limit = requested_limit > limit
+        truncated_limit = isinstance(requested_limit, int) and requested_limit > limit
         if not query:
             return {
                 "query": query, "results": [], "versions": self.versions, "truncated": truncated_limit,
@@ -718,7 +721,7 @@ class Searcher:
         if limit == 0:
             return {
                 "query": query, "results": [], "versions": self.versions, "truncated": truncated_limit,
-                "hint": "limit=0 — возвращено 0 объектов. Укажите limit >= 1.",
+                "hint": f"limit={requested_limit} — возвращено 0 объектов. Укажите limit >= 1.",
             }
         miss_key = self._miss_key(query, kind=kind, version=version)
         pos_key = f"{miss_key}|{limit}"
@@ -796,7 +799,9 @@ class Searcher:
                     if not self._in_version(row, version):
                         hits.pop(record, None)
                 if not hits:
-                    return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": self._suggest(query), "versions": self.versions, "hint": "В указанной версии совпадений нет. Попробуйте без фильтра version."})
+                    # The name resolved; only the version filter failed. Spelling
+                    # suggestions would be misleading here.
+                    return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": [], "versions": self.versions, "hint": "В указанной версии совпадений нет. Попробуйте без фильтра version."})
 
             # Fast negative path: if only weak dense/vector channels matched and there is no
             # lexical/exact/synonym evidence, avoid expensive rerank and return a clear miss.
@@ -913,15 +918,19 @@ class Searcher:
             requested = int(limit)
         except (TypeError, ValueError):
             requested = None
+        # Meta fields belong to THIS call, not to a cached payload: a cached
+        # answer may have been produced with a different requested limit.
         if requested is not None and requested > 50:
             # Even a miss must report the cap: clients should not have to guess
             # whether an empty answer came from a narrowed query or from the limit.
             payload["truncated"] = True
-            if not payload.get("note"):
-                payload["note"] = (
-                    f"Запрошенный limit={requested} уменьшен до 50: возвращается не более 50 "
-                    "объектов. Уточните запрос, kind или version."
-                )
+            payload["note"] = (
+                f"Запрошенный limit={requested} уменьшен до 50: возвращается не более 50 "
+                "объектов. Уточните запрос, kind или version."
+            )
+        else:
+            payload.pop("note", None)
+            payload["truncated"] = False
         return payload
 
     def _suggest(self, query: str, limit: int = 5) -> list[str]:
@@ -957,6 +966,11 @@ class Searcher:
                 return False
             if n in seen:
                 return False
+            # An exact echo of the query is not a «near miss» and only adds noise
+            # (e.g. suggestions=['ТаблицаЗначений'] for a bad version filter).
+            nn = n.lower().replace('ё', 'е')
+            if any(nn == base for base in bases):
+                return False
             if max(self._similar(n, base) for base in bases) < min_similarity:
                 return False
             seen.add(n)
@@ -983,6 +997,35 @@ class Searcher:
                     return names[:limit]
             except Exception as exc:
                 log.debug("suggestions via trigrams: %s", exc)
+
+        # A one-character typo can miss the whole-token trigram query while an
+        # interior trigram still hits the right card (НаитиСтроки -> НайтиСтроки).
+        # Bounded to three indexed slices and ranked by similarity, so the
+        # alphabetically-first junk names never crowd out the real suggestion.
+        if not names and len(probe) >= 6:
+            candidates: dict[str, None] = {}
+            step = max(1, (len(probe) - 3) // 2)
+            for start in {0, step, len(probe) - 3}:
+                piece = probe[start:start + 3].lower().replace('ё', 'е')
+                if len(piece) < 3:
+                    continue
+                try:
+                    rows = execute(
+                        self.db,
+                        "SELECT name, search::score(1) AS score FROM card "
+                        "WHERE keys_trigram @1@ $q ORDER BY score DESC LIMIT $k",
+                        {"q": piece, "k": 24},
+                    )
+                except Exception as exc:
+                    log.debug("suggestions via interior trigrams: %s", exc)
+                    continue
+                for row in (rows[0] if rows else []):
+                    cand = str(row.get("name") or "").strip()
+                    if cand:
+                        candidates.setdefault(cand, None)
+            for cand in sorted(candidates, key=lambda n: -self._similar(n, probe)):
+                if _add_name(cand):
+                    return names[:limit]
 
         # Fallback: indexed name/words channels (no full scan) for root-name typos.
         for p in [probe, q]:
@@ -1159,7 +1202,7 @@ class Searcher:
                     version_note = {
                         "requested": version,
                         "available_versions": sorted(set(available), key=_version_key),
-                        "note": "Requested version is not present in returned states; showing closest available state.",
+                        "note": "Запрошенная версия отсутствует среди возвращённых состояний; показано ближайшее доступное состояние.",
                     }
             record = RecordID("card", primary["id"].split(":", 1)[1])
             members = self._members(record, primary)
@@ -2031,7 +2074,7 @@ class Searcher:
                 if 'parse' in msg.lower() or 'syntax' in msg.lower():
                     hint = "Синтаксическая ошибка SurrealQL. " + hint
                 resp = {"ok": False, "is_error": True, "error": msg, "query": query, "hint": hint}
-                if 'parse' in msg.lower() and re.search(r"\bAS\s+`?[А-Яа-яЁё]", query, re.IGNORECASE):
+                if 'parse' in msg.lower() and re.search(r"\bAS\s+['\"`]?[А-Яа-яЁё]", query, re.IGNORECASE):
                     resp["error_ru"] = (
                         "Синтаксическая ошибка SurrealQL. Возможная причина: кириллический псевдоним после AS "
                         "или кириллическое имя поля без backticks. Используйте ASCII-псевдоним (AS total) "
