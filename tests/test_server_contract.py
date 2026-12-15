@@ -55,8 +55,9 @@ def test_sql_guard_error_sets_mcp_is_error() -> None:
     mcp = _server(payload)
     result = _call(mcp._tool_manager.get_tool("sql"), {"query": "DELETE card"})
     assert result.is_error is True
-    assert result.structured_content == payload
-    assert json.loads(result.content[0].text) == payload
+    expected = dict(payload, rows=[], count=0, truncated=False)
+    assert result.structured_content == expected
+    assert json.loads(result.content[0].text) == expected
     assert "read-only" in result.structured_content["error"]
 
 
@@ -98,3 +99,47 @@ def test_sql_exception_becomes_is_error() -> None:
     assert result.is_error is True
     assert result.structured_content["ok"] is False
     assert "backend failure" in result.structured_content["error"]
+
+
+def test_validation_errors_are_russian_and_flagged() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    for args in (
+        {"mode": "edges"},
+        {"mode": "neighbors"},
+        {"mode": "similar"},
+        {"mode": "path", "source": "A"},
+    ):
+        result = _call(mcp._tool_manager.get_tool("graph"), args)
+        assert result.is_error is True
+        assert result.structured_content["ok"] is False
+        assert any(ch in result.structured_content["error"] for ch in "для Д")
+
+
+def test_annotations_and_required_schema_fields() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    tool = mcp._tool_manager.get_tool("sql")
+    assert tool.annotations is not None
+    assert tool.annotations.read_only_hint is True
+    schema = tool.fn_metadata.output_schema
+    assert schema is not None
+    assert {"ok", "rows", "count", "truncated"} <= set(schema["properties"]) <= set(schema.get("required", [])) or {
+        "ok", "rows", "count", "truncated"
+    } <= set(schema.get("required", []))
+
+
+def test_search_object_graph_share_structured_contract() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher.manifest = {}
+    searcher.search = lambda query, **kw: {"query": query, "results": [], "versions": ["8.3.27.2490"]}
+    searcher.object = lambda name, version=None: {"name": name, "found": False, "suggestions": [], "hint": "hint"}
+    searcher.neighbors = lambda *a, **kw: {"edges": [], "total_edges": 0}
+    mcp = create_server(searcher)
+    r = _call(mcp._tool_manager.get_tool("search"), {"query": "ИнтернетПрокси", "limit": 5})
+    assert r.is_error is False and r.structured_content["ok"] is True
+    assert json.loads(r.content[0].text) == r.structured_content
+    r = _call(mcp._tool_manager.get_tool("object"), {"name": "ТЗ"})
+    assert r.is_error is False and r.structured_content["ok"] is True
+    assert r.structured_content["found"] is False
+    r = _call(mcp._tool_manager.get_tool("graph"), {"mode": "neighbors", "name": "ТаблицаЗначений"})
+    assert r.is_error is False and r.structured_content["ok"] is True

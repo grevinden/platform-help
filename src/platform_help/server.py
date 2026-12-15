@@ -9,11 +9,11 @@ versions under one root.
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 import pydantic_core
 from mcp.server.mcpserver import MCPServer
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from . import __version__
 from .search import Searcher
@@ -21,19 +21,62 @@ from .store import EDGE_TABLES
 
 log = logging.getLogger(__name__)
 
-class SQLResult(TypedDict, total=False):
+class SQLResult(TypedDict):
     """Stable structured contract returned by the ``sql`` tool."""
 
     ok: bool
-    is_error: bool
-    query: str
     rows: list[Any]
     count: int
     truncated: bool
-    note: str
-    hint: str
-    error: str
-    error_ru: str
+    is_error: NotRequired[bool]
+    query: NotRequired[str]
+    note: NotRequired[str]
+    hint: NotRequired[str]
+    error: NotRequired[str]
+    error_ru: NotRequired[str]
+
+
+class SearchPayload(TypedDict):
+    ok: bool
+    query: str
+    results: list[Any]
+    versions: list[str]
+    suggestions: NotRequired[list[str]]
+    hint: NotRequired[str]
+    truncated: NotRequired[bool]
+    is_error: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class ObjectPayload(TypedDict):
+    ok: bool
+    found: bool
+    name: NotRequired[str]
+    object: NotRequired[dict[str, Any]]
+    owner: NotRequired[Any]
+    members: NotRequired[list[Any]]
+    types: NotRequired[list[Any]]
+    examples: NotRequired[list[Any]]
+    see_also: NotRequired[list[Any]]
+    versions: NotRequired[list[Any]]
+    suggestions: NotRequired[list[str]]
+    hint: NotRequired[str]
+    ambiguous: NotRequired[bool]
+    alternatives: NotRequired[list[Any]]
+    alias_used: NotRequired[str]
+    alias_of: NotRequired[str]
+    is_error: NotRequired[bool]
+    error: NotRequired[str]
+
+
+class GraphPayload(TypedDict):
+    ok: bool
+    query: NotRequired[str]
+    edges: NotRequired[list[Any]]
+    hint: NotRequired[str]
+    warning: NotRequired[str]
+    is_error: NotRequired[bool]
+    error: NotRequired[str]
 
 
 INSTRUCTIONS = """\
@@ -66,14 +109,48 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         version=__version__,
         instructions=INSTRUCTIONS + f"\nДоступные версии: {version_hint}.\n",
     )
+    annotations = ToolAnnotations(
+        title="platform-help",
+        read_only_hint=True,
+        destructive_hint=False,
+        open_world_hint=False,
+    )
 
-    @mcp.tool()
+    def _result(payload: Any, *, kind: str) -> CallToolResult:
+        """One JSON object in both text and structured channels, with honest isError."""
+        if not isinstance(payload, dict):
+            payload = {"ok": True, "rows": payload, "count": 1, "truncated": False} if kind == "sql" else {"ok": True, "data": payload}
+        data: dict[str, Any] = dict(payload)
+        failed = data.get("ok") is False or data.get("is_error") is True or bool(data.get("error"))
+        data["ok"] = not failed
+        if kind == "sql":
+            data.setdefault("rows", [])
+            data.setdefault("count", 0)
+            data.setdefault("truncated", False)
+        elif kind == "search":
+            data.setdefault("query", "")
+            data.setdefault("results", [])
+            data.setdefault("versions", list(versions))
+        elif kind == "object":
+            data.setdefault("found", False)
+        if failed:
+            data["is_error"] = True
+            data.setdefault("error", "Ошибка запроса. Уточните параметры и повторите вызов.")
+            data.setdefault("hint", "Используйте search() для поиска точного имени или sql() с read-only SELECT.")
+        text = pydantic_core.to_json(data, fallback=str, indent=2).decode()
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structured_content=data,
+            is_error=failed,
+        )
+
+    @mcp.tool(structured_output=True, annotations=annotations)
     def search(
         query: str,
         limit: int = 8,
         version: str | None = None,
         kind: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> Annotated[CallToolResult, SearchPayload]:
         """Гибридный поиск по справке; результат сразу по всем версиям платформы.
 
         Args:
@@ -82,19 +159,19 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             version: ограничить одной версией платформы (например 8.3.27.2490).
             kind: type, method, property, constructor, global_function или example.
         """
-        return searcher.search(query, limit=limit, version=version, kind=kind)
+        return _result(searcher.search(query, limit=limit, version=version, kind=kind), kind="search")
 
-    @mcp.tool()
-    def object(name: str, version: str | None = None) -> dict[str, Any]:
+    @mcp.tool(structured_output=True, annotations=annotations)
+    def object(name: str, version: str | None = None) -> Annotated[CallToolResult, ObjectPayload]:
         """Всё окружение объекта: сигнатура, параметры, члены, примеры, связи, история.
 
         Args:
             name: точное имя, путь `Тип.Метод`, английское имя, `card:...` ID или canonical_id из search().
             version: версия, из которой брать основное состояние (по умолчанию новая).
         """
-        return searcher.object(name, version=version)
+        return _result(searcher.object(name, version=version), kind="object")
 
-    @mcp.tool()
+    @mcp.tool(structured_output=True, annotations=annotations)
     def graph(
         mode: Literal["neighbors", "similar", "path", "edges"] = "neighbors",
         name: str | None = None,
@@ -104,7 +181,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         relation: str | None = None,
         direction: Literal["both", "in", "out"] = "both",
         limit: int = 20,
-    ) -> dict[str, Any]:
+    ) -> Annotated[CallToolResult, GraphPayload]:
         """Связи графа: соседи, похожие, путь, поиск по рёбрам.
 
         Args:
@@ -121,21 +198,21 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         """
         if mode == "neighbors":
             if not name:
-                return {"error": "name is required for mode=neighbors"}
-            return searcher.neighbors(name, direction=direction, relation=relation, limit=limit)
+                return _result({"error": "Для mode=neighbors укажите name (имя объекта или card:... ID)." }, kind="graph")
+            return _result(searcher.neighbors(name, direction=direction, relation=relation, limit=limit), kind="graph")
         if mode == "similar":
             if not name:
-                return {"error": "name is required for mode=similar"}
-            return searcher.similar(name, limit=limit)
+                return _result({"error": "Для mode=similar укажите name (имя объекта или card:... ID)."}, kind="graph")
+            return _result(searcher.similar(name, limit=limit), kind="graph")
         if mode == "path":
             if not source or not target:
-                return {"error": "source and target are required for mode=path"}
-            return searcher.path(source, target)
+                return _result({"error": "Для mode=path укажите source и target — две точки пути."}, kind="graph")
+            return _result(searcher.path(source, target), kind="graph")
         if not query:
-            return {"error": "query is required for mode=edges"}
-        return searcher.edges(query, limit=limit, relation=relation)
+            return _result({"error": "Для mode=edges укажите query — текст связи, например 'возвращает ТаблицаЗначений'."}, kind="graph")
+        return _result(searcher.edges(query, limit=limit, relation=relation), kind="graph")
 
-    @mcp.tool(structured_output=True)
+    @mcp.tool(structured_output=True, annotations=annotations)
     def sql(query: str) -> Annotated[CallToolResult, SQLResult]:
         """Read-only SurrealQL по таблицам card, manifest, synonym, relation_meta и связям.
 
@@ -155,15 +232,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
                 "error": str(exc),
                 "hint": "Ошибка выполнения SQL. Используйте read-only SELECT/INFO/SHOW/RETURN.",
             }
-        if not isinstance(payload, dict):
-            payload = {"ok": True, "query": query, "rows": payload, "count": 1, "truncated": False}
-        is_error = payload.get("ok") is False or bool(payload.get("is_error"))
-        text = pydantic_core.to_json(payload, fallback=str, indent=2).decode()
-        return CallToolResult(
-            content=[TextContent(type="text", text=text)],
-            structured_content=payload,
-            is_error=is_error,
-        )
+        return _result(payload, kind="sql")
 
     @mcp.resource("help://stats")
     def stats_resource() -> dict[str, Any]:

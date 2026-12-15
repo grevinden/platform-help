@@ -231,6 +231,13 @@ def ensure_read_only(query: str) -> str:
         raise ValueError("Разрешён только один read-only запрос (SELECT/INFO/SHOW/RETURN) без нескольких операторов.")
     first = script.split(None, 1)[0].rstrip("(") if script else ""
     if first not in _READ_ONLY_STARTS:
+        import difflib
+        close = difflib.get_close_matches(first.lower(), [x.lower() for x in _READ_ONLY_STARTS], n=1, cutoff=0.6)
+        if close and first:
+            raise ValueError(
+                f"Неизвестная операция '{first}'. Возможно, опечатка: используйте {close[0].upper()}. "
+                "Разрешены только read-only запросы: SELECT/INFO/SHOW/RETURN."
+            )
         raise ValueError("Разрешены только read-only запросы: SELECT/INFO/SHOW/RETURN.")
     words = set(re.findall(r"[a-z_][a-z0-9_]*", script))
     forbidden = sorted(words & _MUTATIONS)
@@ -624,6 +631,36 @@ class Searcher:
         return [groups[key] for key in order]
 
     # -- public API ------------------------------------------------------
+    def _lexical_probe(self, query: str) -> tuple[bool, bool]:
+        """Cheap lexical probe: (any candidate, strong exact/FTS candidate). No embeddings."""
+        if not query:
+            return False, False
+        strong = bool(self._exact(query) or self._synonym_ids(query))
+        for field, index in (
+            ("keys", "card_keys_fts"),
+            ("name_words", "card_words_fts"),
+            ("search_text", "card_text"),
+        ):
+            try:
+                if self._fts(field, index, query, limit=10):
+                    strong = True
+                    break
+            except Exception as exc:
+                log.debug("lexical probe %s: %s", index, exc)
+        if strong:
+            return True, True
+        try:
+            return bool(self._fts("keys_trigram", "card_trigram_fts", query, limit=10)), False
+        except Exception as exc:
+            log.debug("trigram probe: %s", exc)
+            return False, False
+
+    def _weak_candidate_score(self, query: str) -> float:
+        """Similarity of a trigram-only identifier to its nearest known name."""
+        import difflib
+        ql = query.lower().replace("ё", "е")
+        return max((difflib.SequenceMatcher(None, ql, n.lower().replace("ё", "е")).ratio() for n in self._suggest(query)), default=0.0)
+
     def _miss_key(self, name: str, kind: str | None = None, version: str | None = None) -> str:
         return f"{kind or '*'}|{version or '*'}|{(name or '').strip().lower()}"
 
@@ -643,26 +680,39 @@ class Searcher:
         kind: str | None = None,
     ) -> dict[str, Any]:
         query = " ".join((query or "").split())
-        if not query:
-            return {"query": query, "results": [], "versions": self.versions}
+        requested_limit = limit
+        try:
+            limit = max(0, min(int(limit), 50))
+        except (TypeError, ValueError):
+            limit = 10
+        truncated_limit = requested_limit > limit
+        if not query or limit == 0:
+            return {"query": query, "results": [], "versions": self.versions, "truncated": truncated_limit}
         miss_key = self._miss_key(query, kind=kind, version=version)
-        # Cheap nonsense guard: skip embedding/whole-corpus work when the query has
-        # no recognizable 1С lexicon at all (root typos are still handled by _collect).
+        # Cheap, data-driven misses. No fixed whitelist of «known words»: valid 1С names
+        # are checked against the database itself (exact/FTS/trigram), and only an
+        # identifier-shaped query with zero lexical candidates is rejected early.
         ql = query.lower().replace('ё', 'е')
-        qtokens = set(re.findall(r"[A-Za-zА-Яа-я0-9_]+", ql))
-        known_lex = {
-            'таблица','значений','значения','запрос','регистр','справочник','документ','форма','отчет','отчёт',
-            'выбрать','найти','записать','удалить','скопировать','колонки','строки','row','rows','table','select',
-            'value','copy','filter','read','write','http','com','object','cloth','stock','account','sum','data',
-            'тип','метод','свойство','функция','процедура','массив','структура','соответствие','результат',
-        }
-        if qtokens and not (qtokens & known_lex) and not any(k in ql for k in known_lex) and (len(query) >= 12 or len(qtokens) >= 3):
+        qtokens = re.findall(r"[A-Za-zА-Яа-я0-9_]+", ql)
+        bare_identifier = len(qtokens) == 1 and " " not in query
+        if bare_identifier and len(qtokens[0]) <= 3 and not self._exact(query):
             return self._remember_miss(miss_key, {
-                "query": query,
-                "results": [],
-                "suggestions": [],
+                "query": query, "results": [], "suggestions": [], "versions": self.versions,
+                "hint": "Короткие аббревиатуры (например 'ТЗ') не являются алиасами: используйте search() с полным именем или object() с точным именем.",
+            })
+        if bare_identifier:
+            any_lex, strong_lex = self._lexical_probe(query)
+            if not any_lex or (not strong_lex and self._weak_candidate_score(query) < 0.5):
+                return self._remember_miss(miss_key, {
+                    "query": query, "results": [], "suggestions": self._suggest(query) if any_lex else [], "versions": self.versions,
+                    "hint": "Имя не найдено в справке. Проверьте написание или используйте search() с более коротким фрагментом/ключевыми словами 1С.",
+                })
+        # English prose with no 1С terms and no cross-language bridge is almost always
+        # junk; Russian prose is never gated here (it may legitimately need dense search).
+        if len(qtokens) >= 3 and not re.search(r"[А-Яа-яЁё]", query) and not _cross_lang_terms(query):
+            return self._remember_miss(miss_key, {
+                "query": query, "results": [], "suggestions": [], "versions": self.versions,
                 "hint": "Запрос не содержит узнаваемых терминов справки 1С. Используйте search() с точным именем объекта/метода или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
-                "versions": self.versions,
             })
         with self._lock:
             cached = self._miss_cache.get(miss_key)
@@ -739,17 +789,16 @@ class Searcher:
                 # For bare-name exact queries prefer type/global_function; for any junk push down.
                 if bare:
                     return (0 if (exact and not junk) else 1, 1 if junk else 0, kind_pri if exact else 9, -hit.score, name.lower(), str(row.get('type_name') or '').lower())
-                return (1 if junk else 0, 0 if exact else 1, kind_pri, -hit.score, name.lower(), str(row.get('type_name') or '').lower())
+                # For prose, the cross-encoder is the strongest relevance signal:
+                # never let a generic kind priority (type > method) bury a top rerank hit.
+                rerank = -float((hit.sources or {}).get("rerank") or 0.0)
+                return (1 if junk else 0, 1 if exact else 0, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
             ordered = sorted(ordered, key=_rank_boost)
             if kind:
                 rows = self._load_cards([hit.id for hit in ordered])
                 ordered = [hit for hit in ordered if (rows.get(hit.id) or {}).get("kind") == kind]
                 if not ordered:
                     return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": self._suggest(query), "versions": self.versions, "hint": f"Совпадений с kind='{kind}' не найдено. Попробуйте без фильтра kind."})
-            # Keep score monotonic with final order (agents may sort/filter by score).
-            for i in range(1, len(ordered)):
-                if ordered[i].score > ordered[i - 1].score:
-                    ordered[i].score = ordered[i - 1].score
             results = self._group(ordered[: max(limit * 3, 12)])
             # Programmatic hygiene: junk data cards (<...>, ;artifacts) never appear in top results.
             results = [r for r in results if not _is_junk_name(r.get("name"))]
@@ -757,6 +806,7 @@ class Searcher:
                 "query": query,
                 "results": results[:limit],
                 "versions": self.versions,
+                "truncated": truncated_limit,
             }
 
     def _suggest(self, query: str, limit: int = 5) -> list[str]:
@@ -888,7 +938,12 @@ class Searcher:
         """Everything about one object: identity, signature, members, edges, history."""
         name = (name or "").strip()
         if not name:
-            return {"error": "empty name"}
+            return {
+                "ok": False,
+                "is_error": True,
+                "error": "Пустое имя объекта. Укажите точное имя, Type.Member, card:... ID или canonical_id.",
+                "hint": "Например: object('ТаблицаЗначений.НайтиСтроки') или object('card:t028e6a54b9d0729b').",
+            }
         with self._lock:
             rows = self._find_object(name, version=version)
             if not rows:
@@ -951,11 +1006,17 @@ class Searcher:
                                     if score < 0.2:
                                         continue
                                     candidates.append({"name": item.get("name"), "kind": item.get("kind"), "syntax": item.get("syntax"), "id": str(item.get('id')) if item.get('id') is not None else None, "type_name": item.get('type_name')})
-                            if candidates:
+                            parent_kind = str(parent_rows[0].get("kind") or "")
+                            if candidates and parent_kind == "type":
                                 result["member_suggestions"] = candidates[:10]
                                 # Avoid misleading global suggestions when we already know the owner.
                                 result["suggestions"] = [c.get("name") for c in candidates[:10] if c.get("name")]
-                                result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (это члены этого типа)." 
+                                result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (это члены этого типа)."
+                            elif parent_kind != "type":
+                                result["hint"] = (
+                                    f"Объект '{parent_rows[0].get('name')}' найден как {parent_kind}, а не как тип; "
+                                    f"член '{member}' не найден. Используйте search() с полным именем 'Тип.Член'."
+                                )
                         except Exception:
                             pass
                 return result
@@ -998,6 +1059,22 @@ class Searcher:
             }
             if version_note:
                 payload["version_note"] = version_note
+            distinct: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                key = str(row.get("canonical_id") or row.get("id"))
+                distinct.setdefault(key, {
+                    "id": row.get("id"),
+                    "name": row.get("name"),
+                    "kind": row.get("kind"),
+                    "type_name": row.get("type_name"),
+                })
+            payload["ambiguous"] = len(distinct) > 1
+            if payload["ambiguous"]:
+                payload["alternatives"] = list(distinct.values())[:20]
+            alias_key = name.lower().replace("ё", "е")
+            if alias_key in ALIASES:
+                payload["alias_used"] = alias_key
+                payload["alias_of"] = ALIASES[alias_key]
             return payload
 
     def _find_object(self, name: str, *, version: str | None = None) -> list[dict[str, Any]]:
@@ -1784,12 +1861,12 @@ class Searcher:
                 if 'parse' in msg.lower() or 'syntax' in msg.lower():
                     hint = "Синтаксическая ошибка SurrealQL. " + hint
                 resp = {"ok": False, "is_error": True, "error": msg, "query": query, "hint": hint}
-                if 'parse' in msg.lower() and re.search(r"[А-Яа-яЁё]", query):
+                if 'parse' in msg.lower() and re.search(r"\bAS\s+`?[А-Яа-яЁё]", query, re.IGNORECASE):
                     resp["error_ru"] = (
                         "Синтаксическая ошибка SurrealQL. Возможная причина: кириллический псевдоним после AS "
                         "или кириллическое имя поля без backticks. Используйте ASCII-псевдоним (AS total) "
-                        "или кавычки-обратные blackticks; исходное сообщение сохранено в error."
-                    ).replace('blackticks', 'backticks')
+                        "или обратные кавычки для кириллического имени; исходное сообщение сохранено в error."
+                    )
                 return resp
 
         def _trim(v, depth=0):
@@ -1838,6 +1915,10 @@ class Searcher:
         }
         if rewrite_note:
             result["note"] = rewrite_note
+        if truncated:
+            result["note"] = (result.get("note", "") + " " if result.get("note") else "") + (
+                "Возвращено не более 200 элементов вложенных данных; уточните SELECT или добавьте LIMIT/агрегат."
+            )
         if not clean_rows:
             result["hint"] = "Запрос выполнен, но строк нет. Проверьте фильтры/имена полей или уберите WHERE/LIMIT."
         return result

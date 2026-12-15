@@ -497,3 +497,145 @@ def test_object_short_name_suggestions_and_edges_stems(tmp_path):
             assert "кириллический псевдоним" in err.get("error_ru", "")
     finally:
         s.close()
+
+
+def _add_card(db_path, row):
+    db = connect(db_path)
+    execute(db, "CREATE card CONTENT $row", {"row": prepare_card(row)})
+    db.close()
+
+
+def test_long_valid_identifier_is_not_gated(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    _add_card(db_path, {
+        "id": "card_long", "kind": "type", "name": "ИнтернетПрокси",
+        "versions": ["8.3.27.2490"], "version": "8.3.27.2490",
+        "canonical_id": "k0000000000000333",
+        "keys": ["интернетпрокси"], "search_text": "ИнтернетПрокси",
+        "name_words": "интернетпрокси", "title_text": "ИнтернетПрокси",
+        "embedding_text": "ИнтернетПрокси", "description": "Настройки прокси-сервера.",
+    })
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.search("ИнтернетПрокси", limit=5)
+        assert r["results"] and r["results"][0]["name"] == "ИнтернетПрокси"
+        assert s.sql("SELECT name FROM card WHERE name='ИнтернетПрокси'")["count"] == 1
+    finally:
+        s.close()
+
+
+def test_search_limit_cap_and_negative_paths(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        capped = s.search("ТаблицаЗначений", limit=100)
+        assert capped["truncated"] is True and len(capped["results"]) <= 50
+        assert s.search("ТаблицаЗначений", limit=0)["results"] == []
+        assert s.search("ТаблицаЗначений", limit=-5)["results"] == []
+        junk = s.search("Chapter 16 How to build an app", limit=5)
+        assert junk["results"] == [] and "1С" in junk["hint"]
+        ghost = s.search("ЧеловекКоторогоНет", limit=5)
+        assert ghost["results"] == [] and ghost["suggestions"] == []
+        abbr = s.search("ТЗ", limit=5)
+        assert abbr["results"] == [] and "аббревиатур" in abbr["hint"]
+    finally:
+        s.close()
+
+
+class _FakeEmbed:
+    def encode_hybrid(self, texts, batch_size=1):
+        from types import SimpleNamespace
+        return [SimpleNamespace(dense=[0.0001] * 1024, sparse_indices=[1], sparse_values=[0.5]) for _ in texts]
+
+    def encode_colbert(self, texts, **kwargs):
+        raise RuntimeError("colbert disabled in test")
+
+    def rerank(self, query, candidates):
+        return {cid: (1.0 if "method1" in cid else 0.1) for cid, _text in candidates}
+
+    def close(self):
+        pass
+
+
+def test_prose_ranking_follows_reranker_not_kind_priority(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, rerank=True)
+    s.embed = _FakeEmbed()
+    try:
+        r = s.search("скопировать таблицу значений", limit=5)
+        names = [x["name"] for x in r["results"]]
+        assert names, r
+        assert names[0] == "Скопировать", names
+        assert r["results"][0]["sources"]["rerank"] == 1.0
+    finally:
+        s.close()
+
+
+def test_member_suggestion_is_honest_for_non_type_parent(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    _add_card(db_path, {
+        "id": "card_prop", "kind": "property", "name": "РегистрСведений",
+        "versions": ["8.3.27.2490"], "version": "8.3.27.2490",
+        "canonical_id": "k0000000000000444", "keys": ["регистрсведений"],
+        "search_text": "РегистрСведений", "name_words": "регистрсведений",
+        "title_text": "РегистрСведений", "embedding_text": "РегистрСведений",
+        "type_name": "БиблиотекаКартинок",
+    })
+    db = connect(db_path)
+    execute(db, "RELATE card:card_prop->has_method->card:card_method1 SET key='k2', label='member', role='member', weight=1.0, evidence='field', version='8.3.27.2490', versions=['8.3.27.2490'];")
+    db.close()
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.object("РегистрСведений.НетТакогоМетода")
+        assert r["found"] is False
+        assert r["parent_found"]["kind"] == "property"
+        assert "member_suggestions" not in r
+        assert "члены этого типа" not in r["hint"]
+    finally:
+        s.close()
+
+
+def test_sql_typo_and_error_ru_heuristic(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        typo = s.sql("SELEKT name FRM card")
+        assert typo["is_error"] is True and "опечатка" in typo["error"]
+        wrong = s.sql("SELECT bad_func(1) WHERE x='Таблица'")
+        assert wrong["is_error"] is True and "error_ru" not in wrong
+        alias = s.sql("SELECT name AS Имя FROM card LIMIT 1")
+        assert alias["is_error"] is True and "error_ru" in alias
+    finally:
+        s.close()
+
+def test_sql_truncation_note(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    db = connect(db_path)
+    for i in range(205):
+        execute(db, "CREATE card CONTENT $row", {"row": prepare_card({
+            "id": f"card_extra_{i}", "kind": "type", "name": f"Тип{i}",
+            "versions": ["8.3.27.2490"], "version": "8.3.27.2490",
+            "canonical_id": f"k{i:016x}", "keys": [f"тип{i}"],
+            "search_text": f"Тип{i}", "name_words": f"тип{i}",
+            "title_text": f"Тип{i}", "embedding_text": f"Тип{i}",
+        })})
+    db.close()
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.sql("SELECT name FROM card LIMIT 100000")
+        assert r["truncated"] is True and r["count"] == 200
+        assert "200" in r.get("note", "")
+    finally:
+        s.close()
