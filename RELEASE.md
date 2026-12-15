@@ -222,3 +222,26 @@ platform-help eval --db data/db --sidecar data/sidecar \
 * Хранилище: SurrealDB embedded; ColBERT FP16 и sparse CSR — в sidecar.
 * Лицензии: код MIT (`LICENSE`), `vendor/html-parser` MIT; тексты справки
   принадлежат ООО «1С-Софт» (`NOTICE`). Проект не связан с 1С и не одобрен ею.
+
+## MCP UX contract (ux8, 8.3.27.2490-ux8)
+
+* `sql` теперь всегда возвращает один JSON-объект `{ok,rows,count,truncated,...}`;
+  ошибки read-only guard — `{ok:false,is_error:true,error,hint}` с русскими текстами.
+* `search` имеет детерминированный порядок при равных score и поля `owner`/`type_name`.
+* `graph(edges)` нормализует score к 0..1 и дедуплицирует state-дубли canonical-рёбер.
+* Programmatic aliases/hygiene: `КолонкиТаблицыЗначений` → `КоллекцияКолонокТаблицыЗначений`;
+  мусорные `<...>`/`;`-карточки не попадают в top-results и подсказки.
+* Все контракты `search/object/graph/sql` сохранены; ответы дополнены без удаления инструментов.
+
+### ux9
+
+* Улучшено ранжирование `graph(edges)` для русских словоформ и составного имени `ТаблицаЗначений`.
+* `object` честно обрабатывает короткие аббревиатуры вместо выдуманных алиасов.
+* `sql` добавляет `error_ru` при синтаксической ошибке с кириллицей в запросе.
+
+## MCP structured output (ux10, 8.3.27.2490-ux10)
+
+* `search`, `object`, `graph` и `sql` объявляют `outputSchema` и возвращают `structuredContent`.
+* `sql` дублирует один и тот же JSON-объект в text content и structuredContent; при ошибке guard/выполнения
+  выставляется MCP-level `isError=true` (помимо `"ok":false,"is_error":true` в payload).
+* Пустой результат остаётся успешным: `rows=[]`, `count=0`, `isError=false`.

@@ -9,15 +9,32 @@ versions under one root.
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 
+import pydantic_core
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 from . import __version__
 from .search import Searcher
 from .store import EDGE_TABLES
 
 log = logging.getLogger(__name__)
+
+class SQLResult(TypedDict, total=False):
+    """Stable structured contract returned by the ``sql`` tool."""
+
+    ok: bool
+    is_error: bool
+    query: str
+    rows: list[Any]
+    count: int
+    truncated: bool
+    note: str
+    hint: str
+    error: str
+    error_ru: str
+
 
 INSTRUCTIONS = """\
 Справка платформы 1С:Предприятие 8 как граф объектов с гибридным поиском.
@@ -28,12 +45,16 @@ INSTRUCTIONS = """\
   есть, `states` — варианты объекта (если между версиями он менялся).
 * object(name) — всё окружение объекта одним вызовом: сигнатура, параметры,
   типы, методы и свойства владельца, примеры, «см. также», история версий.
+  Принимает точное имя, `Тип.Метод`, английское имя, `card:...` ID или
+  canonical_id из результатов search().
 * graph(mode=...) — соседи, похожие объекты, путь между объектами, поиск по
-  рёбрам («что возвращает таблицу значений»).
+  рёбрам («что возвращает таблицу значений»). Для name/source/target можно
+  передавать те же ID, что вернул search/object.
 * sql(query) — read-only SurrealQL для нестандартных вопросов.
 
 Имена можно писать по-русски (`РегистрНакопления.Остатки`) или по-английски
 (`AccumulationRegister.Records`). Фильтр `version` ограничивает одну версию.
+Если объект не найден — смотри `suggestions`/`hint` в ответе и повтори с точным именем.
 """
 
 
@@ -68,7 +89,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         """Всё окружение объекта: сигнатура, параметры, члены, примеры, связи, история.
 
         Args:
-            name: имя объекта или путь `Тип.Метод`.
+            name: точное имя, путь `Тип.Метод`, английское имя, `card:...` ID или canonical_id из search().
             version: версия, из которой брать основное состояние (по умолчанию новая).
         """
         return searcher.object(name, version=version)
@@ -90,7 +111,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             mode: neighbors — связи объекта; similar — семантически близкие;
                 path — кратчайший путь между source и target; edges — поиск по
                 тексту связей («кто возвращает таблицу значений»).
-            name: объект для neighbors/similar.
+            name: объект для neighbors/similar (имя, Type.Member, card:... или canonical_id).
             source: начало пути для mode=path.
             target: конец пути для mode=path.
             query: текст для mode=edges.
@@ -101,7 +122,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         if mode == "neighbors":
             if not name:
                 return {"error": "name is required for mode=neighbors"}
-            return searcher.neighbors(name, direction=direction, limit=limit)
+            return searcher.neighbors(name, direction=direction, relation=relation, limit=limit)
         if mode == "similar":
             if not name:
                 return {"error": "name is required for mode=similar"}
@@ -114,16 +135,35 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             return {"error": "query is required for mode=edges"}
         return searcher.edges(query, limit=limit, relation=relation)
 
-    @mcp.tool()
-    def sql(query: str) -> Any:
+    @mcp.tool(structured_output=True)
+    def sql(query: str) -> Annotated[CallToolResult, SQLResult]:
         """Read-only SurrealQL по таблицам card, manifest, synonym, relation_meta и связям.
+
+        Возвращает тот же JSON-объект и в text content, и в structuredContent:
+        {ok, query, rows, count, truncated, note?, hint?}. Ошибка guard/выполнения
+        дополнительно помечается is_error=true на уровне MCP. Пустой результат:
+        ok=true, rows=[], count=0. count() без GROUP ALL дополняется GROUP ALL.
 
         Пример: SELECT name, syntax FROM card WHERE kind = 'method' AND version = '8.3.27.2490' LIMIT 5.
         """
         try:
-            return searcher.sql(query)
-        except ValueError as exc:
-            return {"error": str(exc)}
+            payload = searcher.sql(query)
+        except Exception as exc:
+            payload = {
+                "ok": False,
+                "is_error": True,
+                "error": str(exc),
+                "hint": "Ошибка выполнения SQL. Используйте read-only SELECT/INFO/SHOW/RETURN.",
+            }
+        if not isinstance(payload, dict):
+            payload = {"ok": True, "query": query, "rows": payload, "count": 1, "truncated": False}
+        is_error = payload.get("ok") is False or bool(payload.get("is_error"))
+        text = pydantic_core.to_json(payload, fallback=str, indent=2).decode()
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structured_content=payload,
+            is_error=is_error,
+        )
 
     @mcp.resource("help://stats")
     def stats_resource() -> dict[str, Any]:
