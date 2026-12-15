@@ -114,6 +114,17 @@ def _cross_lang_terms(query: str) -> list[str]:
     return out[:4]
 
 
+_METHOD_INTENT_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9_])(метод(?:ы|а|у|ом|е)?|methods?)(?![A-Za-zА-Яа-яЁё0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _method_intent(query: str) -> bool:
+    """Explicit request for methods, not merely a prose mention of a method name."""
+    return bool(_METHOD_INTENT_RE.search((query or "").lower().replace("ё", "е")))
+
+
 def _plain(value: Any) -> Any:
     if isinstance(value, RecordID):
         return str(value)
@@ -684,7 +695,7 @@ class Searcher:
         import difflib
         return difflib.SequenceMatcher(None, a.lower().replace('ё', 'е'), b.lower().replace('ё', 'е')).ratio()
 
-    def search(
+    def _search_impl(
         self,
         query: str,
         *,
@@ -810,9 +821,15 @@ class Searcher:
             self._graph_boost(hits)
             self._rerank(query, hits)
             ordered = sorted(hits.values(), key=lambda hit: -hit.score)
-            rows_for_order = self._load_cards([hit.id for hit in ordered[:80]])
             ql = query.lower().replace('ё','е')
             bare = "." not in query and " " not in query.strip()
+            method_intent = _method_intent(query)
+            if method_intent:
+                # Method cards often score low on the first pass; they must be
+                # visible to the intent-aware sort instead of being cut at 80.
+                rows_for_order = self._load_cards([hit.id for hit in ordered])
+            else:
+                rows_for_order = self._load_cards([hit.id for hit in ordered[:80]])
             def _rank_boost(hit: Hit) -> tuple:
                 row = rows_for_order.get(hit.id) or {}
                 name = str(row.get('name') or '')
@@ -827,6 +844,11 @@ class Searcher:
                 # For prose, the cross-encoder is the strongest relevance signal:
                 # never let a generic kind priority (type > method) bury a top rerank hit.
                 rerank = -float((hit.sources or {}).get("rerank") or 0.0)
+                if method_intent:
+                    # Explicit «методы X»: methods must outrank properties even when the
+                    # cross-encoder preferred a property description.
+                    kind_group = 0 if kindv == 'method' else 2 if kindv == 'property' else 1
+                    return (1 if junk else 0, 1 if exact else 0, kind_group, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
                 return (1 if junk else 0, 1 if exact else 0, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
             ordered = sorted(ordered, key=_rank_boost)
             if kind:
@@ -866,10 +888,41 @@ class Searcher:
                     f"Методы {names} определены у нескольких типов; уточните владельца в запросе, "
                     f"например '{sample}', или используйте object('Тип.Метод') для конкретного типа."
                 )
+            if method_intent and payload["results"] and not payload.get("hint"):
+                if not any(g.get("kind") == "method" for g in payload["results"][:3]):
+                    payload["hint"] = (
+                        "Для полного списка методов конкретного типа используйте object('Тип') → "
+                        "members.methods; search(..., kind='method') ограничивает выдачу методами."
+                    )
             if payload["results"]:
                 with self._lock:
                     self._remember_positive(pos_key, payload)
             return payload
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        version: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Public search: always explain a capped limit, including on miss paths."""
+        payload = self._search_impl(query, limit=limit, version=version, kind=kind)
+        try:
+            requested = int(limit)
+        except (TypeError, ValueError):
+            requested = None
+        if requested is not None and requested > 50:
+            # Even a miss must report the cap: clients should not have to guess
+            # whether an empty answer came from a narrowed query or from the limit.
+            payload["truncated"] = True
+            if not payload.get("note"):
+                payload["note"] = (
+                    f"Запрошенный limit={requested} уменьшен до 50: возвращается не более 50 "
+                    "объектов. Уточните запрос, kind или version."
+                )
+        return payload
 
     def _suggest(self, query: str, limit: int = 5) -> list[str]:
         """Near misses: trigram index first, then lightweight lexical/prefix fallback.

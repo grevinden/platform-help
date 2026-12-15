@@ -717,3 +717,20 @@ def test_sql_large_limit_is_capped_before_execution(tmp_path):
         assert result["count"] <= 200
     finally:
         s.close()
+
+
+def test_search_limit_cap_has_explicit_note(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        capped = s.search("ТаблицаЗначений", limit=100000)
+        assert capped["truncated"] is True
+        assert len(capped["results"]) <= 50
+        assert "100000" in capped["note"] and "50" in capped["note"]
+        miss = s.search("asdkjhasdkjh 12345 !!!!", limit=999)
+        assert miss["results"] == []
+        assert miss["truncated"] is True and "50" in miss["note"]
+    finally:
+        s.close()

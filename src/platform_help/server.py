@@ -50,6 +50,7 @@ class SearchPayload(TypedDict):
     suggestions: NotRequired[list[str]]
     hint: NotRequired[str]
     truncated: NotRequired[bool]
+    note: NotRequired[str]
     overloaded: NotRequired[list[Any]]
     is_error: NotRequired[bool]
     error: NotRequired[str]

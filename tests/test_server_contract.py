@@ -262,3 +262,69 @@ def test_path_reports_auto_resolution() -> None:
     result = searcher.path("A", "B")
     assert result["auto_resolved"] == ["target"]
     assert result["resolved"]["target"] == {"query": "B", "name": "Синий", "exact": False}
+
+
+def test_method_intent_ranks_methods_above_properties() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher._lock = __import__("threading").RLock()
+    searcher._miss_cache = {}
+    searcher._positive_cache = {}
+    hits = {
+        "m1": SimpleNamespace(id="m1", score=0.2, sources={"exact": 0.1}),
+        "p1": SimpleNamespace(id="p1", score=0.9, sources={"exact": 0.1}),
+    }
+    searcher._collect = lambda query, **kw: (hits, {})
+    searcher._load_cards = lambda ids: {
+        "m1": {
+            "id": "m1", "name": "Получить", "kind": "method", "canonical_id": "km",
+            "type_name": "РегистрНакопления", "version": "8.3.27.2490",
+            "versions": ["8.3.27.2490"],
+        },
+        "p1": {
+            "id": "p1", "name": "ОбменДанными", "kind": "property", "canonical_id": "kp",
+            "type_name": "РегистрНакопления", "version": "8.3.27.2490",
+            "versions": ["8.3.27.2490"],
+        },
+    }
+    searcher._apply_colbert = lambda *a, **kw: None
+    searcher._graph_boost = lambda *a, **kw: None
+    searcher._rerank = lambda *a, **kw: None
+    assert searcher.search("методы регистра накопления", limit=5)["results"][0]["kind"] == "method"
+    assert searcher.search("свойства регистра накопления", limit=5)["results"][0]["kind"] == "property"
+
+
+def test_method_intent_loads_low_ranked_methods() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher._lock = __import__("threading").RLock()
+    searcher._miss_cache = {}
+    searcher._positive_cache = {}
+    hits = {
+        f"r{i}": SimpleNamespace(id=f"r{i}", score=1.0 - i / 200, sources={"exact": 0.1})
+        for i in range(100)
+    }
+    searcher._collect = lambda query, **kw: (hits, {})
+
+    def load(ids: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for i in range(100):
+            rid = f"r{i}"
+            if rid not in ids:
+                continue
+            out[rid] = {
+                "id": rid,
+                "name": "Получить" if i == 90 else f"Свойство{i}",
+                "kind": "method" if i == 90 else "property",
+                "canonical_id": f"k{i}",
+                "version": "8.3.27.2490",
+                "versions": ["8.3.27.2490"],
+            }
+        return out
+
+    searcher._load_cards = load
+    searcher._apply_colbert = lambda *a, **kw: None
+    searcher._graph_boost = lambda *a, **kw: None
+    searcher._rerank = lambda *a, **kw: None
+    result = searcher.search("методы регистра накопления", limit=3)
+    assert result["results"][0]["kind"] == "method"

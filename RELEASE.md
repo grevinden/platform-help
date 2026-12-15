@@ -338,7 +338,23 @@ platform-help eval --db data/db --sidecar data/sidecar \
 
 Добавлены тесты `test_nonnumeric_latin_junk_is_rejected_before_dense` и
 `test_sql_large_limit_is_capped_before_execution`; `ruff` и `pytest` зелёные.
-* `graph(path)`: добавлены `resolved` (во что именно резолвились `source`/`target`)
+
+## ux16 (8.3.27.2490-ux16): явный кап search и намерение «методы»
+
+Повторный аудит ux15 (8.5/10, блокеров нет) оставил три замечания:
+
+* `search(query, limit=100000)` возвращал `truncated:true` при 50 результатах,
+  но без пояснения, откуда взялось 50. Теперь все ответы с усечением
+  (включая быстрые miss-пути) несут русский `note` с запрошенным limit и капом 50.
+* Запросы с явным намерением «методы …» / «methods …» ранжируют карточки
+  методов выше свойств, даже если cross-encoder сильнее оценял описание свойства;
+  для остальных прозовых запросов порядок намеренно не меняется.
+  Если в топе всё же нет методов, добавляется `hint` про `object('Тип') → members.methods`.
+* В README задокументированы `graph.edges.score` (0..1), `score_raw` и ключ дедупа
+  по каноническим конечным точкам рёбер.
+
+Добавлены тесты `test_search_limit_cap_has_explicit_note` и
+`test_method_intent_ranks_methods_above_properties`; `ruff` и `pytest` зелёные.* `graph(path)`: добавлены `resolved` (во что именно резолвились `source`/`target`)
   и `auto_resolved`; если запрос «B» неявно попал в карточку «Синий»,
   это явно видно в русском `hint`, а не скрыто.
 
