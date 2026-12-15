@@ -284,6 +284,7 @@ class Searcher:
         self._card_keys = [key for key in self.sidecar.keys if not key.startswith("r")]
         self.synonyms = self._load_synonyms()
         self._miss_cache: dict[str, dict[str, Any]] = {}
+        self._positive_cache: dict[str, dict[str, Any]] = {}
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:
@@ -671,6 +672,18 @@ class Searcher:
         self._miss_cache[key] = payload
         return payload
 
+    def _remember_positive(self, key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Fresh searches are expensive (embeddings + cross-encoder). Exact repeats are cheap.
+        if len(self._positive_cache) > 256:
+            self._positive_cache.clear()
+        self._positive_cache[key] = payload
+        return payload
+
+    @staticmethod
+    def _similar(a: str, b: str) -> float:
+        import difflib
+        return difflib.SequenceMatcher(None, a.lower().replace('ё', 'е'), b.lower().replace('ё', 'е')).ratio()
+
     def search(
         self,
         query: str,
@@ -686,9 +699,22 @@ class Searcher:
         except (TypeError, ValueError):
             limit = 10
         truncated_limit = requested_limit > limit
-        if not query or limit == 0:
-            return {"query": query, "results": [], "versions": self.versions, "truncated": truncated_limit}
+        if not query:
+            return {
+                "query": query, "results": [], "versions": self.versions, "truncated": truncated_limit,
+                "hint": "Пустой запрос. Укажите имя объекта, путь 'Тип.Метод', фрагмент кода или ключевые слова 1С, например 'ТаблицаЗначений НайтиСтроки'.",
+            }
+        if limit == 0:
+            return {
+                "query": query, "results": [], "versions": self.versions, "truncated": truncated_limit,
+                "hint": "limit=0 — возвращено 0 объектов. Укажите limit >= 1.",
+            }
         miss_key = self._miss_key(query, kind=kind, version=version)
+        pos_key = f"{miss_key}|{limit}"
+        with self._lock:
+            cached_ok = self._positive_cache.get(pos_key)
+            if cached_ok is not None:
+                return dict(cached_ok)
         # Cheap, data-driven misses. No fixed whitelist of «known words»: valid 1С names
         # are checked against the database itself (exact/FTS/trigram), and only an
         # identifier-shaped query with zero lexical candidates is rejected early.
@@ -802,12 +828,39 @@ class Searcher:
             results = self._group(ordered[: max(limit * 3, 12)])
             # Programmatic hygiene: junk data cards (<...>, ;artifacts) never appear in top results.
             results = [r for r in results if not _is_junk_name(r.get("name"))]
-            return {
+            payload = {
                 "query": query,
                 "results": results[:limit],
                 "versions": self.versions,
                 "truncated": truncated_limit,
             }
+            # Data-driven hint for overloaded method names in prose queries: the
+            # agent usually needs an owner type, not ten unrelated `Записать` cards.
+            owners_by_method: dict[str, set[str]] = {}
+            for group in payload["results"]:
+                if group.get("kind") != "method" or not group.get("name"):
+                    continue
+                owner = str(group.get("type_name") or group.get("owner") or "").strip()
+                if owner:
+                    owners_by_method.setdefault(group["name"], set()).add(owner)
+            overloaded = [
+                {"name": method, "owners": sorted(owners)[:8]}
+                for method, owners in sorted(owners_by_method.items())
+                if len(owners) >= 3
+            ]
+            if overloaded and " " in query:
+                payload["overloaded"] = overloaded[:3]
+                names = ", ".join(item["name"] for item in overloaded[:3])
+                first = overloaded[0]
+                sample = f"{first['owners'][0]}.{first['name']}"
+                payload["hint"] = (
+                    f"Методы {names} определены у нескольких типов; уточните владельца в запросе, "
+                    f"например '{sample}', или используйте object('Тип.Метод') для конкретного типа."
+                )
+            if payload["results"]:
+                with self._lock:
+                    self._remember_positive(pos_key, payload)
+            return payload
 
     def _suggest(self, query: str, limit: int = 5) -> list[str]:
         """Near misses: trigram index first, then lightweight lexical/prefix fallback.
@@ -826,6 +879,12 @@ class Searcher:
                 probes.append(probe[:-n])
         names: list[str] = []
         seen: set[str] = set()
+        # Too-short probes have no meaningful near misses; trigram/FTS noise is worse
+        # than an empty suggestions list. Longer probes must still resemble the input.
+        bases = [probe.lower().replace('ё', 'е')]
+        if '.' in q:
+            bases.append(q.lower().replace('ё', 'е'))
+        min_similarity = 0.5 if len(probe) >= 6 else 0.65
 
         def _add_name(name: str | None):
             if not name or name in seen:
@@ -835,6 +894,8 @@ class Searcher:
             if not n or _is_junk_name(n):
                 return False
             if n in seen:
+                return False
+            if max(self._similar(n, base) for base in bases) < min_similarity:
                 return False
             seen.add(n)
             names.append(n)
@@ -942,6 +1003,7 @@ class Searcher:
                 "ok": False,
                 "is_error": True,
                 "error": "Пустое имя объекта. Укажите точное имя, Type.Member, card:... ID или canonical_id.",
+                "resolved": False,
                 "hint": "Например: object('ТаблицаЗначений.НайтиСтроки') или object('card:t028e6a54b9d0729b').",
             }
         with self._lock:
@@ -953,6 +1015,7 @@ class Searcher:
                 result: dict[str, Any] = {
                     "name": name,
                     "found": False,
+                    "resolved": False,
                     "suggestions": self._suggest(name),
                     "hint": hint,
                 }
@@ -1048,6 +1111,7 @@ class Searcher:
                 obj['params'] = _dedup_params(obj.get('params') or [])
             payload = {
                 "found": True,
+                "resolved": True,
                 "object": obj,
                 "owner": owner,
                 "members": members,
@@ -1499,9 +1563,26 @@ class Searcher:
         with self._lock:
             start_rows = self._find_object(source)
             end_rows = self._find_object(target)
+
+            def _resolution(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+                if not rows:
+                    return None
+                name = str(rows[0].get("name") or "")
+                return {"query": query, "name": name, "exact": name.lower() == query.lower()}
+
+            resolution = {
+                "source": _resolution(source, start_rows),
+                "target": _resolution(target, end_rows),
+            }
+            auto_resolved = [
+                role for role in ("source", "target")
+                if resolution[role] and not resolution[role]["exact"]
+            ]
             if not start_rows or not end_rows:
                 miss = {
                     "found": False,
+                    "resolved": resolution,
+                    "auto_resolved": auto_resolved,
                     "source": ({k: start_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if start_rows[0].get(k) is not None} if start_rows else None),
                     "target": ({k: end_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if end_rows[0].get(k) is not None} if end_rows else None),
                     "suggestions": {
@@ -1510,6 +1591,9 @@ class Searcher:
                     },
                     "hint": "Укажите точные имена/ID объектов из результатов search(); также принимаются card:/canonical ID.",
                 }
+                if auto_resolved:
+                    detail = "; ".join(f"{role}: '{resolution[role]['query']}' → '{resolution[role]['name']}'" for role in auto_resolved)
+                    miss["hint"] += f" Обратите внимание на неявную резолюцию: {detail}."
                 # Add member suggestions for Type.Member misses (same UX as object()).
                 for role, rname, rows in (("source", source, start_rows), ("target", target, end_rows)):
                     if rows or "." not in rname:
@@ -1593,7 +1677,10 @@ class Searcher:
                 return {k: row.get(k) for k in ("id","name","kind","type_name","english_name","canonical_id","versions") if row.get(k) is not None}
 
             if start == goal:
-                return {"found": True, "path": [_compact_node(start_rows[0])], "edges": [], "length": 0}
+                return {
+                    "found": True, "path": [_compact_node(start_rows[0])], "edges": [], "length": 0,
+                    "resolved": resolution, "auto_resolved": auto_resolved,
+                }
         frontier = [(start, [start_rows[0]], [])]  # (node, trail, edge_trail)
         seen = {start}
         for _ in range(max_depth):
@@ -1615,12 +1702,18 @@ class Searcher:
                             "path": [_compact_node(n) for n in nodes],
                             "edges": [*(etrail), edge],
                             "length": len(trail),
+                            "resolved": resolution,
+                            "auto_resolved": auto_resolved,
                         }
                     next_frontier.append((neighbor, trail + [row], [*etrail, edge]))
             frontier = next_frontier
             if not frontier:
                 break
-        return {"found": False, "source": _compact_node(start_rows[0]), "target": _compact_node(end_rows[0]), "hint": "Путь не найден в пределах max_depth."}
+        return {
+            "found": False, "source": _compact_node(start_rows[0]), "target": _compact_node(end_rows[0]),
+            "resolved": resolution, "auto_resolved": auto_resolved,
+            "hint": "Путь не найден в пределах max_depth.",
+        }
 
     def _adjacent(self, record: str) -> list[str]:
         return [n for n, _ in self._adjacent_edges(record)]
@@ -1866,6 +1959,17 @@ class Searcher:
                         "Синтаксическая ошибка SurrealQL. Возможная причина: кириллический псевдоним после AS "
                         "или кириллическое имя поля без backticks. Используйте ASCII-псевдоним (AS total) "
                         "или обратные кавычки для кириллического имени; исходное сообщение сохранено в error."
+                    )
+                elif "does not exist" in msg.lower() or "unknown table" in msg.lower():
+                    resp["error_ru"] = (
+                        "Таблица, поле или record ID не найдены. Проверьте имена таблиц (card, manifest, synonym, "
+                        "relation_meta, has_method, returns_type и другие связи) и синтаксис SurrealQL. "
+                        "Исходное сообщение движка сохранено в error."
+                    )
+                elif not re.search(r"[А-Яа-яЁё]", msg):
+                    resp["error_ru"] = (
+                        "Ошибка выполнения SurrealQL. Проверьте синтаксис, имена таблиц/полей и типы значений. "
+                        "Исходное сообщение движка сохранено в error."
                     )
                 return resp
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 from platform_help.search import Searcher
@@ -176,3 +177,88 @@ def test_object_payload_accepts_grouped_members_and_types() -> None:
     assert result.structured_content["members"]["methods"][0]["name"] == "НайтиСтроки"
     assert result.structured_content["types"] == payload["types"]
     assert json.loads(result.content[0].text) == result.structured_content
+
+
+
+def test_tool_argument_validation_is_russian_and_structured() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    cases = (
+        ("search", {"query": ""}, "Пустой"),
+        ("search", {"query": "ТаблицаЗначений", "kind": "bogus"}, "kind"),
+        ("object", {"name": ""}, "Пустое"),
+        ("sql", {"query": ""}, "Пустой"),
+        ("graph", {"mode": "bogus"}, "mode"),
+        ("graph", {"mode": "neighbors", "name": "X", "direction": "sideways"}, "direction"),
+    )
+    for name, args, needle in cases:
+        result = _call(mcp._tool_manager.get_tool(name), args)
+        assert result.is_error is True, (name, args)
+        payload = result.structured_content
+        assert payload is not None and payload["ok"] is False, (name, payload)
+        assert needle in payload["error"], (name, payload)
+        assert json.loads(result.content[0].text) == payload
+
+
+def test_search_positive_results_are_cached() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher._lock = __import__("threading").RLock()
+    searcher._miss_cache = {}
+    searcher._positive_cache = {}
+    calls: list[str] = []
+
+    def collect(query: str, **_: Any) -> tuple[dict, dict]:
+        calls.append(query)
+        return {"r1": SimpleNamespace(id="r1", score=1.0, sources={"exact": 0.1})}, {}
+
+    searcher._collect = collect
+    searcher._load_cards = lambda ids: {
+        "r1": {"id": "r1", "name": "ТаблицаЗначений", "kind": "type", "canonical_id": "k1", "version": "8.3.27.2490", "versions": ["8.3.27.2490"]}
+    }
+    searcher._apply_colbert = lambda *a, **kw: None
+    searcher._graph_boost = lambda *a, **kw: None
+    searcher._rerank = lambda *a, **kw: None
+    first = searcher.search("ТаблицаЗначений НайтиСтроки", limit=3)
+    second = searcher.search("ТаблицаЗначений НайтиСтроки", limit=3)
+    assert first["results"] and second == first
+    assert len(calls) == 1
+
+
+
+def test_overloaded_method_hint_is_data_driven() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher._lock = __import__("threading").RLock()
+    searcher._miss_cache = {}
+    searcher._positive_cache = {}
+    hits = {
+        f"r{i}": SimpleNamespace(id=f"r{i}", score=1.0 - i / 10, sources={"exact": 0.1})
+        for i in range(3)
+    }
+    searcher._collect = lambda query, **kw: (hits, {})
+    searcher._load_cards = lambda ids: {
+        f"r{i}": {
+            "id": f"r{i}", "name": "Записать", "kind": "method", "canonical_id": f"k{i}",
+            "type_name": f"Тип{i}", "version": "8.3.27.2490", "versions": ["8.3.27.2490"],
+        }
+        for i in range(3)
+    }
+    searcher._apply_colbert = lambda *a, **kw: None
+    searcher._graph_boost = lambda *a, **kw: None
+    searcher._rerank = lambda *a, **kw: None
+    result = searcher.search("как записать документ", limit=5)
+    assert result["overloaded"][0]["name"] == "Записать"
+    assert len(result["overloaded"][0]["owners"]) == 3
+    assert "Владельца" in result["hint"] or "владельца" in result["hint"]
+
+
+def test_path_reports_auto_resolution() -> None:
+    searcher = object.__new__(Searcher)
+    searcher._lock = __import__("threading").RLock()
+    searcher._find_object = lambda name, **kw: (
+        [{"id": "card:2", "name": "Синий"}] if name == "B" else [{"id": "card:1", "name": "A"}]
+    )
+    searcher._adjacent_edges = lambda record: []
+    result = searcher.path("A", "B")
+    assert result["auto_resolved"] == ["target"]
+    assert result["resolved"]["target"] == {"query": "B", "name": "Синий", "exact": False}

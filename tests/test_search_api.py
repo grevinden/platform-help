@@ -639,3 +639,52 @@ def test_sql_truncation_note(tmp_path):
         assert "200" in r.get("note", "")
     finally:
         s.close()
+
+
+
+def test_suggestions_are_not_noisy_for_unrelated_misses(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        names = s._suggest("ЧеловекКоторогоНет")
+        assert names == [] or all(Searcher._similar(n, "ЧеловекКоторогоНет") >= 0.5 for n in names)
+        miss = s.object("ЧеловекКоторогоНет")
+        assert miss["found"] is False
+        assert miss.get("suggestions", []) == [] or all(
+            Searcher._similar(n, "ЧеловекКоторогоНет") >= 0.5 for n in miss["suggestions"]
+        )
+        assert Searcher._similar("Скропировать", "Скопировать") >= 0.9
+    finally:
+        s.close()
+
+
+def test_sql_unknown_table_has_russian_error(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        err = s.sql("SELECT * FROM nosuchtable")
+        assert err["ok"] is False and err["is_error"] is True
+        assert "не найден" in err["error_ru"]
+        assert err["error"]
+    finally:
+        s.close()
+
+
+
+def test_object_resolved_flag_distinguishes_miss_from_failure(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        found = s.object("ТаблицаЗначений")
+        assert found["found"] is True and found["resolved"] is True
+        miss = s.object("ЧеловекКоторогоНет")
+        assert miss["found"] is False and miss["resolved"] is False
+        assert "error" not in miss
+    finally:
+        s.close()
