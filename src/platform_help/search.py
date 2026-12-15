@@ -733,9 +733,19 @@ class Searcher:
                     "query": query, "results": [], "suggestions": self._suggest(query) if any_lex else [], "versions": self.versions,
                     "hint": "Имя не найдено в справке. Проверьте написание или используйте search() с более коротким фрагментом/ключевыми словами 1С.",
                 })
+        cross_terms = _cross_lang_terms(query)
+        # Non-Russian queries need a lexical anchor (exact/FTS/trigram) or a known
+        # EN→RU bridge. Otherwise dense-only similarity returns confident junk.
+        if not re.search(r"[А-Яа-яЁё]", query) and not cross_terms:
+            any_lex, _ = self._lexical_probe(query)
+            if not any_lex:
+                return self._remember_miss(miss_key, {
+                    "query": query, "results": [], "suggestions": [], "versions": self.versions,
+                    "hint": "Запрос не содержит узнаваемых терминов справки 1С. Используйте search() с точным именем объекта/метода или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
+                })
         # English prose with no 1С terms and no cross-language bridge is almost always
         # junk; Russian prose is never gated here (it may legitimately need dense search).
-        if len(qtokens) >= 3 and not re.search(r"[А-Яа-яЁё]", query) and not _cross_lang_terms(query):
+        if len(qtokens) >= 3 and not re.search(r"[А-Яа-яЁё]", query) and not cross_terms:
             return self._remember_miss(miss_key, {
                 "query": query, "results": [], "suggestions": [], "versions": self.versions,
                 "hint": "Запрос не содержит узнаваемых терминов справки 1С. Используйте search() с точным именем объекта/метода или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
@@ -746,7 +756,6 @@ class Searcher:
                 return dict(cached)
             hits, vectors = self._collect(query, version=version)
             # Cross-language lexical bridge: add exact/FTS channels for frequent EN->RU terms.
-            cross_terms = _cross_lang_terms(query)
             if cross_terms:
                 for i, term in enumerate(cross_terms):
                     # Earlier/high-signal bridges (select rows -> НайтиСтроки) rank above generic ones.
@@ -1938,12 +1947,27 @@ class Searcher:
         # Common agent trap: count() without GROUP ALL returns 1 per row.
         ql = query.lower()
         rewrite_note = None
+        limit_capped = False
         if re.search(r"\bcount\s*\(", ql) and "group all" not in ql and "group by" not in ql and ql.lstrip().startswith("select"):
             # auto-rewrite safe aggregate shape: SELECT count() ... GROUP ALL
             if not re.search(r"\blimit\b|\bsplit\b|\bfetch\b", ql):
                 query2 = query.rstrip().rstrip(';') + " GROUP ALL"
                 rewrite_note = "Авто-добавлен GROUP ALL для корректного агрегатного count(); исходный запрос без GROUP ALL возвращает count на каждую строку."
                 query = query2
+        # Guard against accidental multi-megabyte answers: cap a single top-level
+        # LIMIT before execution and report the rewrite. Nested values are capped later.
+        limit_match = re.search(r"\bLIMIT\s+(\d+)\b", query, re.IGNORECASE)
+        if (
+            query.lstrip().lower().startswith("select")
+            and limit_match
+            and int(limit_match.group(1)) > 200
+            and len(re.findall(r"\bLIMIT\b", query, re.IGNORECASE)) == 1
+        ):
+            requested = limit_match.group(1)
+            query = query[: limit_match.start(1)] + "200" + query[limit_match.end(1) :]
+            cap_note = f"LIMIT {requested} уменьшен до 200: MCP sql возвращает не более 200 строк. Уточните WHERE или используйте агрегат."
+            rewrite_note = (rewrite_note + " " if rewrite_note else "") + cap_note
+            limit_capped = True
         with self._lock:
             try:
                 raw = execute(self.db, query, params)
@@ -2002,8 +2026,11 @@ class Searcher:
         # Surreal execute may return list-of-result-sets; unwrap single SELECT result set.
         if len(rows) == 1 and isinstance(rows[0], list):
             rows = rows[0]
+        # Top-level row cap (in addition to nested collections) with an explicit flag.
+        top_capped = max(0, len(rows) - 200)
+        rows = rows[:200]
         # detect truncation marker
-        truncated = False
+        truncated = bool(top_capped or limit_capped)
         clean_rows = []
         for r in rows:
             if isinstance(r, dict) and 'truncated_items' in r and len(r) == 1:
@@ -2019,10 +2046,15 @@ class Searcher:
         }
         if rewrite_note:
             result["note"] = rewrite_note
-        if truncated:
-            result["note"] = (result.get("note", "") + " " if result.get("note") else "") + (
-                "Возвращено не более 200 элементов вложенных данных; уточните SELECT или добавьте LIMIT/агрегат."
+        if truncated and not limit_capped:
+            detail = (
+                f"Возвращено не более 200 строк (пропущено {top_capped}); уточните WHERE или используйте агрегат."
+                if top_capped
+                else "LIMIT уменьшен до 200; уточните WHERE или используйте агрегат."
+                if limit_capped
+                else "Возвращено не более 200 элементов вложенных данных; уточните SELECT или добавьте LIMIT/агрегат."
             )
+            result["note"] = (result.get("note", "") + " " if result.get("note") else "") + detail
         if not clean_rows:
             result["hint"] = "Запрос выполнен, но строк нет. Проверьте фильтры/имена полей или уберите WHERE/LIMIT."
         return result

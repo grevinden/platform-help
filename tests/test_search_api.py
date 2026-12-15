@@ -688,3 +688,32 @@ def test_object_resolved_flag_distinguishes_miss_from_failure(tmp_path):
         assert "error" not in miss
     finally:
         s.close()
+
+
+
+def test_nonnumeric_latin_junk_is_rejected_before_dense(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        junk = s.search("asdkjhasdkjh 12345 !!!!", limit=5)
+        assert junk["results"] == [] and junk["suggestions"] == []
+        assert "1С" in junk["hint"]
+    finally:
+        s.close()
+
+
+def test_sql_large_limit_is_capped_before_execution(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        result = s.sql("SELECT name FROM card LIMIT 100000")
+        assert result["ok"] is True
+        assert "LIMIT 200" in result["query"]
+        assert "200" in result["note"]
+        assert result["count"] <= 200
+    finally:
+        s.close()
