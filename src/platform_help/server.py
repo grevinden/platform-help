@@ -54,8 +54,9 @@ class ObjectPayload(TypedDict):
     name: NotRequired[str]
     object: NotRequired[dict[str, Any]]
     owner: NotRequired[Any]
-    members: NotRequired[list[Any]]
-    types: NotRequired[list[Any]]
+    # searcher.object() returns grouped maps, not flat lists, for these two fields.
+    members: NotRequired[dict[str, Any]]
+    types: NotRequired[dict[str, Any]]
     examples: NotRequired[list[Any]]
     see_also: NotRequired[list[Any]]
     versions: NotRequired[list[Any]]

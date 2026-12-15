@@ -143,3 +143,36 @@ def test_search_object_graph_share_structured_contract() -> None:
     assert r.structured_content["found"] is False
     r = _call(mcp._tool_manager.get_tool("graph"), {"mode": "neighbors", "name": "ТаблицаЗначений"})
     assert r.is_error is False and r.structured_content["ok"] is True
+
+
+
+def test_object_payload_accepts_grouped_members_and_types() -> None:
+    """Real object() answers use maps for members/types; outputSchema must match them."""
+    payload = {
+        "found": True,
+        "object": {"name": "ТаблицаЗначений", "kind": "type"},
+        "owner": None,
+        "members": {
+            "methods": [{"id": "card:m1", "name": "НайтиСтроки", "kind": "method"}],
+            "properties": [{"id": "card:p1", "name": "Колонки", "kind": "property"}],
+            "constructors": [],
+        },
+        "types": {"returns": [], "params": [], "property": [], "element": []},
+        "examples": [],
+        "see_also": [],
+        "versions": [],
+        "changed": False,
+        "ambiguous": False,
+        "alias_used": "колонкитаблицызначений",
+        "alias_of": "КоллекцияКолонокТаблицыЗначений",
+    }
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher.manifest = {}
+    searcher.object = lambda name, version=None: dict(payload, name=name)
+    mcp = create_server(searcher)
+    result = _call(mcp._tool_manager.get_tool("object"), {"name": "КолонкиТаблицыЗначений"})
+    assert result.is_error is False
+    assert result.structured_content["members"]["methods"][0]["name"] == "НайтиСтроки"
+    assert result.structured_content["types"] == payload["types"]
+    assert json.loads(result.content[0].text) == result.structured_content

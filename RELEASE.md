@@ -271,3 +271,20 @@ platform-help eval --db data/db --sidecar data/sidecar \
 
 Контракт инструментов `search/object/graph/sql` сохранён: удалений и
 переименований нет, добавлены только поля и уточнённые формы ошибок.
+
+## ux12 (8.3.27.2490-ux12): исправление outputSchema инструмента `object`
+
+`ObjectPayload` объявлял `members` и `types` как списки, хотя `Searcher.object()`
+возвращает для них группы (`methods`/`properties`/`constructors` и
+`returns`/`params`/`property`/`element`). Валидация `structuredContent` в MCP SDK
+отвергала ответ, и `object()` падал с `Error executing tool object` для любого
+найденного объекта, включая алиасы и неоднозначные имена.
+
+* Типы полей в `ObjectPayload` приведены к фактическим:
+  `members: dict`, `types: dict`; остальные поля контракта не изменились.
+* Добавлен тест `test_object_payload_accepts_grouped_members_and_types`,
+  прогоняющий realistic payload через `tool.run(..., convert_result=True)`.
+* Проверено живым JSON-RPC против образа ux12: `object` по алиасу
+  `КолонкиТаблицыЗначений`, неоднозначному `Колонки`, `ТаблицаЗначений.Колонки`
+  и `ТаблицаЗначений.НайтиСтроки` возвращает `isError=false`, а поля
+  `alias_used`/`alias_of`/`ambiguous` на месте.
