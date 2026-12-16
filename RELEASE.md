@@ -489,4 +489,7 @@ platform-help eval --db data/db --sidecar data/sidecar \
 `test_search_unknown_version_lists_available_versions_without_embedding`,
 проверки полного шаблона в `test_graph_neighbors_restores_parameterized_member_names`
 и `test_edges_loads_syntax_to_restore_endpoint_names`, обновлённая проверка
-схемы `search`. `ruff` и `pytest` зелёные.
+схемы `search`. `ruff` и `pytest` зелёные (140 test).
+
+Образ: `ghcr.io/grevinden/platform-help:8.3.27.2490-ux21`, digest
+`sha256:a7cd87bbb12ef010ffb8971e0c458f9bb45494b8b80a09c5ce5fc8cbf82a8862`.
