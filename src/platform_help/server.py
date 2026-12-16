@@ -28,6 +28,10 @@ GRAPH_MODES = ("neighbors", "similar", "path", "edges")
 GRAPH_DIRECTIONS = ("both", "in", "out")
 
 
+class _BadArgument(ValueError):
+    """A list/dict arrived where the tool expects a scalar argument."""
+
+
 def _text(value: Any) -> str | None:
     """Normalize LLM client input before validation; keep errors in Russian."""
     if value is None:
@@ -36,16 +40,43 @@ def _text(value: Any) -> str | None:
         return value
     if isinstance(value, (int, float, bool)):
         return str(value)
-    return None
+    raise _BadArgument("Аргумент должен быть строкой, числом или null; списки и объекты не поддерживаются.")
 
 
 def _integer(value: Any, default: int) -> int:
     if value is None:
         return default
+    if isinstance(value, (list, tuple, dict, set)):
+        raise _BadArgument("Аргумент limit должен быть числом или null, не списком/объектом.")
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _arg_error(exc: Exception, kind: str) -> Any:
+    """Build a Russian, structured error for a rejected argument."""
+    from mcp.types import CallToolResult, TextContent
+
+    data = {
+        "ok": False,
+        "is_error": True,
+        "error": str(exc),
+        "hint": "Передайте одно скалярное значение (строку, число или null).",
+    }
+    payload: dict[str, Any] = dict(data)
+    if kind == "sql":
+        payload.update(rows=[], count=0, truncated=False)
+    elif kind == "search":
+        payload.update(query="", results=[], suggestions=[], versions=[])
+    elif kind == "object":
+        payload.update(found=False, resolved=False)
+    text = pydantic_core.to_json(payload, fallback=str, indent=2).decode()
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content=payload,
+        is_error=True,
+    )
 
 
 class SQLResult(TypedDict):
@@ -118,6 +149,13 @@ class GraphPayload(TypedDict):
     truncated: NotRequired[bool]
     relations_scanned: NotRequired[list[str]]
     available_relations: NotRequired[list[str]]
+    name: NotRequired[str]
+    source: NotRequired[dict[str, Any]]
+    target: NotRequired[dict[str, Any]]
+    suggestions: NotRequired[Any]
+    parent_found: NotRequired[Any]
+    member_suggestions: NotRequired[Any]
+    member_suggestions_names: NotRequired[Any]
     errors: NotRequired[list[Any]]
     hint: NotRequired[str]
     warning: NotRequired[str]
@@ -207,8 +245,11 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             version: ограничить одной версией платформы (например 8.3.27.2490).
             kind: type, method, property, constructor, global_function или example.
         """
-        query, version, kind = _text(query), _text(version), _text(kind)
-        limit = _integer(limit, 8)
+        try:
+            query, version, kind = _text(query), _text(version), _text(kind)
+            limit = _integer(limit, 8)
+        except _BadArgument as exc:
+            return _arg_error(exc, "search")
         if query is None or not query.strip():
             return _result(
                 {
@@ -236,7 +277,10 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             name: точное имя, путь `Тип.Метод`, английское имя, `card:...` ID или canonical_id из search().
             version: версия, из которой брать основное состояние (по умолчанию новая).
         """
-        name, version = _text(name), _text(version)
+        try:
+            name, version = _text(name), _text(version)
+        except _BadArgument as exc:
+            return _arg_error(exc, "object")
         if name is None or not name.strip():
             return _result(
                 {
@@ -272,10 +316,13 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             direction: направление обхода для neighbors.
             limit: предел числа результатов.
         """
-        mode, direction = _text(mode) or "neighbors", _text(direction) or "both"
-        name, source, target = _text(name), _text(source), _text(target)
-        query, relation = _text(query), _text(relation)
-        limit = _integer(limit, 20)
+        try:
+            mode, direction = _text(mode) or "neighbors", _text(direction) or "both"
+            name, source, target = _text(name), _text(source), _text(target)
+            query, relation = _text(query), _text(relation)
+            limit = _integer(limit, 20)
+        except _BadArgument as exc:
+            return _arg_error(exc, "graph")
         if mode not in GRAPH_MODES:
             return _result(
                 {
@@ -319,7 +366,10 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
         Пример: SELECT name, syntax FROM card WHERE kind = 'method' AND version = '8.3.27.2490' LIMIT 5.
         """
-        query = _text(query)
+        try:
+            query = _text(query)
+        except _BadArgument as exc:
+            return _arg_error(exc, "sql")
         if query is None or not query.strip():
             return _result(
                 {

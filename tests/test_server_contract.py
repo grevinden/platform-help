@@ -376,7 +376,16 @@ def test_wrong_type_arguments_stay_in_russian_contract() -> None:
     searcher.manifest = {}
     searcher.search = lambda query, **kw: {"query": query, "results": [], "versions": []}
     searcher.object = lambda name, version=None: {"name": name, "found": False}
-    searcher.sql = lambda query: {"ok": True, "rows": [], "count": 0, "truncated": False, "query": query}
+    def fake_sql(query):
+        if not str(query).upper().startswith(("SELECT", "INFO", "SHOW", "RETURN")):
+            return {
+                "ok": False, "is_error": True,
+                "error": "Разрешены только read-only запросы: SELECT/INFO/SHOW/RETURN.",
+                "rows": [], "count": 0, "truncated": False,
+            }
+        return {"ok": True, "rows": [], "count": 0, "truncated": False, "query": query}
+
+    searcher.sql = fake_sql
     searcher.neighbors = lambda *a, **kw: {"edges": []}
     mcp = create_server(searcher)
 
@@ -388,7 +397,9 @@ def test_wrong_type_arguments_stay_in_russian_contract() -> None:
     assert r.is_error is False and r.structured_content["name"] == "12345"
 
     r = _call(mcp._tool_manager.get_tool("sql"), {"query": 42})
-    assert r.is_error is False and r.structured_content["query"] == "42"
+    # A non-SQL scalar is Russian guard error with rows/count, not pydantic text.
+    assert r.is_error is True and r.structured_content["rows"] == []
+    assert r.structured_content["count"] == 0 and "read-only" in r.structured_content["error"]
 
     r = _call(mcp._tool_manager.get_tool("graph"), {"mode": "neighbors", "name": 77, "limit": None})
     assert r.is_error is False and r.structured_content is not None
@@ -402,4 +413,23 @@ def test_output_schemas_cover_real_payload_keys() -> None:
             "member_suggestions", "suggestions", "hint", "alias_used", "alias_of", "ambiguous"} <= obj
     gr = set(tools["graph"].fn_metadata.output_schema["properties"])
     assert {"ok", "found", "object", "edges", "similar", "path", "length", "total_edges",
-            "truncated", "relations_scanned", "hint"} <= gr
+            "truncated", "relations_scanned", "hint", "source", "target", "name",
+            "suggestions", "parent_found", "member_suggestions",
+            "member_suggestions_names"} <= gr
+
+
+def test_collection_arguments_are_russian_structured_errors() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    for name, args in (
+        ("search", {"query": ["ТаблицаЗначений"]}),
+        ("object", {"name": {"value": "ТаблицаЗначений"}}),
+        ("sql", {"query": ["SELECT 1"]}),
+        ("graph", {"mode": "neighbors", "name": ["ТаблицаЗначений"]}),
+    ):
+        result = _call(mcp._tool_manager.get_tool(name), args)
+        assert result.is_error is True, name
+        assert result.structured_content["ok"] is False, name
+        assert any(word in result.structured_content["error"] for word in ("список", "объект")), name
+        if name == "sql":
+            assert result.structured_content["rows"] == []
+            assert result.structured_content["count"] == 0

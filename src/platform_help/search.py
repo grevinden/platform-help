@@ -9,6 +9,7 @@ one answer shows the object in every indexed platform version at once.
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import threading
@@ -317,6 +318,8 @@ class Searcher:
         self.synonyms = self._load_synonyms()
         self._miss_cache: dict[str, dict[str, Any]] = {}
         self._positive_cache: dict[str, dict[str, Any]] = {}
+        self._object_cache: dict[tuple[str, str | None], dict[str, Any]] = {}
+        self._edges_cache: dict[tuple[str, int, str | None], dict[str, Any]] = {}
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:
@@ -1138,6 +1141,10 @@ class Searcher:
                 "hint": "Например: object('ТаблицаЗначений.НайтиСтроки') или object('card:t028e6a54b9d0729b').",
             }
         with self._lock:
+            cache_key = (name, str(version) if version else None)
+            cached = self._object_cache.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
             rows = [
                 _display_member(row) if str(row.get("name") or "").startswith("<") else row
                 for row in self._find_object(name, version=version)
@@ -1176,6 +1183,9 @@ class Searcher:
                             for item in items:
                                 if not isinstance(item, dict):
                                     continue
+                                if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                    continue
+                                item = _display_member(_plain(item))
                                 n = str(item.get("name") or "")
                                 nl = n.lower()
                                 if ql in nl or nl in ql:
@@ -1191,6 +1201,9 @@ class Searcher:
                                 for item in items:
                                     if not isinstance(item, dict):
                                         continue
+                                    if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                        continue
+                                    item = _display_member(_plain(item))
                                     n = str(item.get("name") or "")
                                     k = f"{item.get('kind')}:{n.lower()}"
                                     if not n or k in seen_n:
@@ -1208,7 +1221,7 @@ class Searcher:
                                 result["member_suggestions"] = candidates[:10]
                                 # Avoid misleading global suggestions when we already know the owner.
                                 result["suggestions"] = [c.get("name") for c in candidates[:10] if c.get("name")]
-                                result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (это члены этого типа)."
+                                result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (связанные члены; проверьте kind)."
                             elif parent_kind != "type":
                                 result["hint"] = (
                                     f"Объект '{parent_rows[0].get('name')}' найден как {parent_kind}, а не как тип; "
@@ -1216,6 +1229,9 @@ class Searcher:
                                 )
                         except Exception:
                             pass
+                if len(self._object_cache) >= 256:
+                    self._object_cache.clear()
+                self._object_cache[cache_key] = copy.deepcopy(result)
                 return result
             primary = rows[0]
             # Prefer a state that actually contains requested version; report mismatch.
@@ -1295,6 +1311,9 @@ class Searcher:
             if alias_key in ALIASES:
                 payload["alias_used"] = alias_key
                 payload["alias_of"] = ALIASES[alias_key]
+            if len(self._object_cache) >= 256:
+                self._object_cache.clear()
+            self._object_cache[cache_key] = copy.deepcopy(payload)
             return payload
 
     def _find_object(self, name: str, *, version: str | None = None) -> list[dict[str, Any]]:
@@ -1601,6 +1620,9 @@ class Searcher:
                             for item in items:
                                 if not isinstance(item, dict):
                                     continue
+                                if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                    continue
+                                item = _display_member(_plain(item))
                                 n = str(item.get("name") or "")
                                 nl = n.lower()
                                 if ql in nl or nl in ql:
@@ -1623,6 +1645,9 @@ class Searcher:
                                 for item in items:
                                     if not isinstance(item, dict):
                                         continue
+                                    if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                        continue
+                                    item = _display_member(_plain(item))
                                     n = str(item.get("name") or "")
                                     k = f"{item.get('kind')}:{n.lower()}"
                                     if not n or k in seen_n:
@@ -1645,7 +1670,7 @@ class Searcher:
                                 miss["suggestions"] = [c.get('name') for c in cands[:10] if c.get('name')]
                                 miss["hint"] = (
                                     f"Тип '{pr[0].get('name')}' найден, но член '{member}' не найден. "
-                                    "Смотрите member_suggestions (это члены этого типа)."
+                                    "Смотрите member_suggestions (связанные члены; проверьте kind)."
                                 )
                         except Exception:
                             pass
@@ -1669,15 +1694,19 @@ class Searcher:
                         continue
                     try:
                         sql = (
-                            f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version}} AS nodes "
+                            f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version, canonical_id, syntax}} AS nodes "
                             f"FROM ONLY $id"
                         )
                         result = execute(self.db, sql, {"id": record})
                         nodes = (result[0].get("nodes") if result and result[0] else None) or []
                         for node in nodes:
                             if isinstance(node, dict) and node.get("name"):
-                                plain = _plain(node)
-                                ek = f"{table}|{label}|{plain.get('id')}"
+                                plain = _display_member(_plain(node))
+                                plain.pop("syntax", None)
+                                # Version states of one card share a canonical_id:
+                                # collapse them so the agent sees one relation.
+                                endpoint = plain.get("canonical_id") or plain.get("id")
+                                ek = f"{table}|{label}|{endpoint}"
                                 if ek in seen_edges:
                                     continue
                                 seen_edges.add(ek)
@@ -1825,6 +1854,9 @@ class Searcher:
                             for item in items:
                                 if not isinstance(item, dict):
                                     continue
+                                if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                    continue
+                                item = _display_member(_plain(item))
                                 n = str(item.get("name") or "")
                                 k = f"{item.get('kind')}:{n.lower()}"
                                 if not n or k in seen_n:
@@ -1848,7 +1880,7 @@ class Searcher:
                             miss.setdefault('member_suggestions_names', {})[role] = [c.get('name') for c in cands[:10] if c.get('name')]
                             miss["hint"] = (
                                 f"Тип '{pr[0].get('name')}' найден, но член '{member}' не найден. "
-                                "Смотрите member_suggestions (это члены этого типа)."
+                                "Смотрите member_suggestions (связанные члены; проверьте kind)."
                             )
                     except Exception:
                         pass
@@ -1856,6 +1888,7 @@ class Searcher:
             start, goal = start_rows[0]["id"], end_rows[0]["id"]
 
             def _compact_node(row):
+                row = _display_member(row)
                 return {k: row.get(k) for k in ("id","name","kind","type_name","english_name","canonical_id","versions") if row.get(k) is not None}
 
             if start == goal:
@@ -1940,6 +1973,10 @@ class Searcher:
             return uniq
 
         with self._lock:
+            cache_key = (str(query or ""), int(limit), str(relation or ""))
+            cached = self._edges_cache.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
             tables = [relation] if relation in EDGE_LABELS else RELATION_TABLES
             found: list[dict[str, Any]] = []
             scanned: list[str] = []
@@ -1993,8 +2030,12 @@ class Searcher:
                         rows = execute(
                             self.db,
                             f"SELECT id, in, out, text, search::score(1) AS score FROM {table} "
-                            f"WHERE text @1@ $q ORDER BY score DESC LIMIT $k",
-                            {"q": probe, "k": max(limit, 20)},
+                            # SurrealDB cannot use the FULLTEXT index when LIMIT is a
+                            # bound parameter: LIMIT $k scanned the whole edge table
+                            # (24 s per probe here). The integer is normalized by the
+                            # tool layer, so an inline literal is both safe and fast.
+                            f"WHERE text @1@ $q ORDER BY score DESC LIMIT {max(int(limit), 20)}",
+                            {"q": probe},
                         )
                         for row in rows[0] if rows else []:
                             plain = _plain(row)
@@ -2039,10 +2080,10 @@ class Searcher:
                         ids.append(v)
             names: dict[str, dict[str, Any]] = {}
             if ids:
-                rows = execute(self.db, "SELECT id, name, kind, type_name, canonical_id FROM $ids", {"ids": [RecordID('card', i.split(':',1)[1]) for i in ids]})
+                rows = execute(self.db, "SELECT id, name, kind, type_name, canonical_id, syntax FROM $ids", {"ids": [RecordID('card', i.split(':',1)[1]) for i in ids]})
                 for row in rows[0] if rows else []:
                     pr = _plain(row)
-                    names[pr['id']] = {k: pr.get(k) for k in ('id','name','kind','type_name','canonical_id') if pr.get(k)}
+                    names[pr['id']] = {k: pr.get(k) for k in ('id','name','kind','type_name','canonical_id','syntax') if pr.get(k)}
 
             # Dedupe by relation + canonical endpoints (state duplicates) + normalized text.
             uniq = []
@@ -2092,7 +2133,9 @@ class Searcher:
                 for side in ('in', 'out'):
                     v = e.get(side)
                     if isinstance(v, str) and v in names:
-                        compact = {k: names[v].get(k) for k in ('id','name','kind','type_name') if names[v].get(k)}
+                        compact = {k: names[v].get(k) for k in ('id','name','kind','type_name','syntax') if names[v].get(k)}
+                        compact = _display_member(compact)
+                        compact.pop('syntax', None)
                         e[side] = compact
             result: dict[str, Any] = {"query": query, "edges": found, "relations_scanned": scanned}
             if relation and relation not in EDGE_LABELS:
@@ -2112,6 +2155,9 @@ class Searcher:
                 )
             if errors:
                 result["errors"] = errors
+            if len(self._edges_cache) >= 128:
+                self._edges_cache.clear()
+            self._edges_cache[cache_key] = copy.deepcopy(result)
             return result
 
     def sql(self, query: str, params: dict[str, Any] | None = None) -> Any:

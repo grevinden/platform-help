@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from platform_help.search import Searcher
 from platform_help.sidecar import SidecarWriter
 from platform_help.store import (
@@ -864,4 +866,105 @@ def test_search_bare_identifier_typo_has_suggestion():
     r = s.search("Скопироват")
     assert r["results"] == []
     assert "Скопировать" in (r.get("suggestions") or []), r
+
+
+def test_edges_uses_literal_limit_and_is_cached(monkeypatch, tmp_path):
+    import platform_help.search as mod
+
+    original = mod.execute
+    seen: list[tuple[str, Any]] = []
+
+    def wrapped(db, sql, params=None):
+        seen.append((str(sql), params))
+        return original(db, sql, params)
+
+    monkeypatch.setattr(mod, "execute", wrapped)
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        first = s.edges("Скопировать", limit=7)
+        fts = [sql for sql, _ in seen if "search::score(1)" in sql]
+        assert fts and all("LIMIT 20" in sql for sql in fts)
+        assert not any("LIMIT $k" in sql for sql in fts)
+        before = len(seen)
+        repeat = s.edges("Скопировать", limit=7)
+        assert len(seen) == before and repeat == first
+    finally:
+        s.close()
+
+
+def test_graph_neighbors_restores_parameterized_member_names(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed_parameterized(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.neighbors("СправочникМенеджер.<Имя справочника>", limit=20)
+        names = [str((e.get("object") or {}).get("name") or "") for e in r["edges"]]
+        assert "НайтиПоКоду" in names, names
+        assert not any(n.startswith("<") for n in names), names
+        assert all("syntax" not in (e.get("object") or {}) for e in r["edges"])
+    finally:
+        s.close()
+
+
+def test_edges_loads_syntax_to_restore_endpoint_names(monkeypatch, tmp_path):
+    import platform_help.search as mod
+
+    original = mod.execute
+    seen: list[str] = []
+
+    def wrapped(db, sql, params=None):
+        text = str(sql)
+        seen.append(text)
+        if "search::score(1)" in text and "$q" in text:
+            return [[{
+                "id": "synthetic:edge",
+                "in": "card:card_pm_tmpl",
+                "out": "card:card_pm_method",
+                "text": "тип содержит метод",
+                "score": 0.9,
+            }]]
+        return original(db, sql, params)
+
+    monkeypatch.setattr(mod, "execute", wrapped)
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed_parameterized(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        result = s.edges("содержит", limit=20)
+        assert any("SELECT id, name, kind, type_name, canonical_id, syntax FROM $ids" in sql for sql in seen)
+        endpoints = [e.get("out") for e in result["edges"] if isinstance(e.get("out"), dict)]
+        assert endpoints and endpoints[0]["name"] == "НайтиПоКоду", endpoints
+        assert all("syntax" not in e for e in endpoints)
+    finally:
+        s.close()
+
+
+def test_object_result_is_cached(monkeypatch, tmp_path):
+    import platform_help.search as mod
+
+    original = mod.execute
+    calls = []
+
+    def wrapped(db, sql, params=None):
+        calls.append(str(sql))
+        return original(db, sql, params)
+
+    monkeypatch.setattr(mod, "execute", wrapped)
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        first = s.object("ТаблицаЗначений")
+        assert first["found"] is True
+        before = len(calls)
+        second = s.object("ТаблицаЗначений")
+        assert second == first and len(calls) == before
+    finally:
+        s.close()
 

@@ -415,3 +415,35 @@ platform-help eval --db data/db --sidecar data/sidecar \
 `test_wrong_type_arguments_stay_in_russian_contract` и
 `test_output_schemas_cover_real_payload_keys`; `ruff` и `pytest` зелёные
 (131 test).
+
+## ux19 (8.3.27.2490-ux19): стоимость рёбер и честные детали контракта
+
+Аудит ux18 (9/10, блокеров и регрессий нет) показал остатки, которые мешают
+агенту на слепых сценариях. Исправлено программно, без пересборки данных:
+
+* **`graph mode=edges` стал быстрым.** Причина 48–63 с: в SurrealDB FULLTEXT-индекс
+  не используется, когда `LIMIT` передан параметром (`LIMIT $k`) — движок сканировал
+  всю таблицу связей за 13–24 с на пробу. Теперь предел подставляется целым
+  литералом (`LIMIT 20`): первый запрос ~0.3 с вместо ~56 с. Добавлен кэш ответов
+  `edges` (128 записей, копии), повтор не обращается к БД.
+* **`object()` кэшируется** (256 записей по имени и версии, глубокие копии):
+  повтор того же объекта не стоит 0.9–3.7 с.
+* **`_display_member()` применён в `graph`** (`neighbors`, `path`, `edges`):
+  `<Имя` больше не протекает в концы рёбер. Для этого проекции `neighbors`
+  и `edges` дополнительно читают `syntax`, который и содержит настоящее имя;
+  после восстановления поле `syntax` из ответа удаляется. Соседи дедуплируются
+  по `canonical_id`, а не по record ID версии.
+* **`outputSchema` graph** дополнен семью реально возвращаемыми ключами:
+  `source`, `target`, `name`, `suggestions`, `parent_found`,
+  `member_suggestions`, `member_suggestions_names`.
+* **Подсказки по членам** больше не смешивают типы с методами: кандидаты
+  фильтруются по `kind` (`method`/`property`/`constructor`), шаблонные имена
+  восстанавливаются, хинт говорит «связанные члены», а не «это члены этого типа».
+* **Списки/объекты вместо скаляров** теперь дают русскую ошибку с
+  `structuredContent` и `isError=true`, а не молча сбрасывают фильтр.
+* Тест N4 для `sql` приведён к живому поведению (`42` — не SQL: guard error с
+  `rows:[]`/`count:0`).
+
+Новые тесты: `test_edges_uses_literal_limit_and_is_cached`,
+`test_object_result_is_cached`, `test_collection_arguments_are_russian_structured_errors`;
+`ruff` и `pytest` зелёные (136 test).
