@@ -99,6 +99,7 @@ class SearchPayload(TypedDict):
     query: str
     results: list[Any]
     versions: list[str]
+    available_versions: NotRequired[list[str]]
     suggestions: NotRequired[list[str]]
     hint: NotRequired[str]
     truncated: NotRequired[bool]
@@ -150,8 +151,8 @@ class GraphPayload(TypedDict):
     relations_scanned: NotRequired[list[str]]
     available_relations: NotRequired[list[str]]
     name: NotRequired[str]
-    source: NotRequired[dict[str, Any]]
-    target: NotRequired[dict[str, Any]]
+    source: NotRequired[Any]
+    target: NotRequired[Any]
     suggestions: NotRequired[Any]
     parent_found: NotRequired[Any]
     member_suggestions: NotRequired[Any]
@@ -365,6 +366,8 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         ok=true, rows=[], count=0. count() без GROUP ALL дополняется GROUP ALL.
 
         Пример: SELECT name, syntax FROM card WHERE kind = 'method' AND version = '8.3.27.2490' LIMIT 5.
+        SELECT DISTINCT version FROM manifest обрабатывается программно (список версий). Для
+        кириллических псевдонимов/полей используйте backticks (`Имя`) или ASCII-псевдоним.
         """
         try:
             query = _text(query)

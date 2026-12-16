@@ -790,6 +790,7 @@ def test_sql_quoted_cyrillic_alias_has_russian_error(monkeypatch):
         result = searcher.sql(query)
         assert result["ok"] is False
         assert "backticks" in result["error_ru"]
+        assert "backticks" in result["hint"]
 
 
 def _seed_parameterized(db_path, sidecar_path):
@@ -839,7 +840,8 @@ def test_parameterized_members_get_real_name_from_syntax(tmp_path):
         assert "НайтиПоКоду" in names, names
         assert "<Имя" not in names
         m = next(m for m in r["members"]["methods"] if m["name"] == "НайтиПоКоду")
-        assert m.get("parameterized") is True and m.get("name_template") == "<Имя"
+        assert m.get("parameterized") is True
+        assert m.get("name_template") == "<Имя справочника>"
 
         resolved = s.object("СправочникМенеджер.<Имя справочника>.НайтиПоКоду")
         assert resolved["found"] is True, resolved
@@ -851,6 +853,47 @@ def test_parameterized_members_get_real_name_from_syntax(tmp_path):
         assert bare.get("hint") and "параметризован" in bare["hint"]
     finally:
         s.close()
+
+
+def test_display_member_omits_template_when_it_cannot_be_restored():
+    import platform_help.search as mod
+
+    out = mod._display_member({"name": "<Имя", "syntax": "Прочитать()"})
+    assert out["name"] == "Прочитать"
+    assert out.get("parameterized") is True
+    assert "name_template" not in out
+
+
+def test_sql_distinct_version_from_manifest_is_supported():
+    import threading
+
+    s = object.__new__(Searcher)
+    s.versions = ["8.3.10.2772", "8.3.18.1959", "8.3.27.2490"]
+    s._lock = threading.RLock()
+    result = s.sql("SELECT DISTINCT version FROM manifest")
+    assert result["ok"] is True
+    assert [row["version"] for row in result["rows"]] == s.versions
+    assert result["count"] == 3 and result["truncated"] is False
+    capped = s.sql("SELECT DISTINCT version FROM manifest LIMIT 2")
+    assert [row["version"] for row in capped["rows"]] == s.versions[:2]
+    assert capped["truncated"] is True
+
+
+def test_search_unknown_version_lists_available_versions_without_embedding():
+    import threading
+
+    s = object.__new__(Searcher)
+    s.versions = ["8.3.10.2772", "8.3.18.1959", "8.3.27.2490"]
+    s._lock = threading.RLock()
+    s._miss_cache = {}
+    s._positive_cache = {}
+    calls: list[Any] = []
+    s._collect = lambda *a, **k: calls.append((a, k)) or ({}, [])  # type: ignore[method-assign]
+    result = s.search("ТаблицаЗначений", version="8.3.99.9999")
+    assert result["results"] == []
+    assert result["available_versions"] == s.versions
+    assert all(v in result["hint"] for v in s.versions)
+    assert calls == [], "unknown version must be rejected before vector work"
 
 
 def test_search_bare_identifier_typo_has_suggestion():
@@ -906,6 +949,10 @@ def test_graph_neighbors_restores_parameterized_member_names(tmp_path):
         assert "НайтиПоКоду" in names, names
         assert not any(n.startswith("<") for n in names), names
         assert all("syntax" not in (e.get("object") or {}) for e in r["edges"])
+        endpoints = [e.get("object") or {} for e in r["edges"]]
+        restored = [e for e in endpoints if e.get("name") == "НайтиПоКоду"]
+        assert restored and restored[0].get("name_template") == "<Имя справочника>", endpoints
+        assert all("type_name" not in e for e in endpoints), endpoints
     finally:
         s.close()
 
@@ -940,6 +987,7 @@ def test_edges_loads_syntax_to_restore_endpoint_names(monkeypatch, tmp_path):
         endpoints = [e.get("out") for e in result["edges"] if isinstance(e.get("out"), dict)]
         assert endpoints and endpoints[0]["name"] == "НайтиПоКоду", endpoints
         assert all("syntax" not in e for e in endpoints)
+        assert endpoints[0].get("name_template") == "<Имя справочника>", endpoints
     finally:
         s.close()
 

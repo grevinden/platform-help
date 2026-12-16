@@ -106,7 +106,7 @@ platform-help build --offline \
 | `search(query, limit=8, version=None, kind=None)` | Гибридный поиск; ответ сгруппирован по объектам, у каждого — `versions`, `states`, `changed`. |
 | `object(name, version=None)` | Всё окружение объекта: сигнатура, параметры, типы, члены, примеры, связи, история. Имя можно писать как `РегистрНакопления.Остатки`. |
 | `graph(mode, …)` | `neighbors` — соседи, `similar` — семантически близкие, `path` — путь между объектами, `edges` — поиск по тексту связей. |
-| `sql(query)` | Read-only SurrealQL к `card`, `manifest`, `synonym`, `relation_meta` и таблицам связей. |
+| `sql(query)` | Read-only SurrealQL к `card`, `manifest`, `synonym`, `relation_meta` и таблицам связей; `SELECT DISTINCT version FROM manifest` поддерживается программно. |
 
 Ресурсы: `help://stats`, `help://versions`, `help://schema`, `help://relations`.
 
@@ -125,7 +125,13 @@ query="возвращает таблицу значений")`, а не полн
 структурированную ошибку.
 
 `version` — необязательный фильтр одной версии (`8.3.27.2490`). Без него поиск
-идёт по всем версиям, а `object` берёт состояние из новейшей.
+идёт по всем версиям, а `object` берёт состояние из новейшей. Неизвестная версия
+отвергается сразу: в `search` возвращаются `available_versions` и перечень
+доступных версий в `hint`, без дорогого векторного поиска.
+
+Для кириллических имён полей и псевдонимов в SurrealQL используйте backticks
+(`Имя`) или ASCII-псевдоним (`AS total`); при синтаксической ошибке `sql`
+сообщает это явно в `hint` и `error_ru`.
 
 ## Сборка базы из архивов
 

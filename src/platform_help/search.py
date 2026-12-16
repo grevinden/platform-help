@@ -98,8 +98,21 @@ def _display_member(item: dict[str, Any]) -> dict[str, Any]:
         return item
     out = dict(item)
     out["name"] = head
-    out["name_template"] = raw
     out["parameterized"] = True
+    # The stored name is only '<Имя'; the full template lives in the owner
+    # suffix of type_name, e.g. 'СправочникМенеджер.<Имя справочника>'.
+    # Never leak the truncated '<Имя' as a template. If a full template
+    # cannot be recovered, omit the field instead of showing a bogus one.
+    type_name = str(item.get("type_name") or "").strip()
+    template = ""
+    if "." in type_name:
+        candidate = type_name.rsplit(".", 1)[1].strip()
+        if candidate.startswith("<") and candidate.endswith(">") and len(candidate) > len(raw):
+            template = candidate
+    if template:
+        out["name_template"] = template
+    else:
+        out.pop("name_template", None)
     return out
 
 
@@ -747,6 +760,21 @@ class Searcher:
                 "query": query, "results": [], "versions": self.versions, "truncated": truncated_limit,
                 "hint": f"limit={requested_limit} — возвращено 0 объектов. Укажите limit >= 1.",
             }
+        # Reject a version outside the loaded manifest before paying for
+        # embeddings/rerank: an unknown version can never match any card.
+        if version and self.versions and version not in self.versions:
+            available = list(self.versions)
+            return self._remember_miss(self._miss_key(query, kind=kind, version=version), {
+                "query": query,
+                "results": [],
+                "suggestions": [],
+                "versions": available,
+                "available_versions": available,
+                "hint": (
+                    f"Версия '{version}' не найдена. Доступные версии: {', '.join(available)}. "
+                    "Уберите фильтр version или укажите одну из перечисленных."
+                ),
+            })
         miss_key = self._miss_key(query, kind=kind, version=version)
         pos_key = f"{miss_key}|{limit}"
         with self._lock:
@@ -830,7 +858,14 @@ class Searcher:
                 if not hits:
                     # The name resolved; only the version filter failed. Spelling
                     # suggestions would be misleading here.
-                    return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": [], "versions": self.versions, "hint": "В указанной версии совпадений нет. Попробуйте без фильтра version."})
+                    available = list(self.versions)
+                    hint = "В указанной версии совпадений нет. Попробуйте без фильтра version."
+                    if available:
+                        hint += f" Доступные версии: {', '.join(available)}."
+                    return self._remember_miss(miss_key, {
+                        "query": query, "results": [], "suggestions": [],
+                        "versions": available, "available_versions": available, "hint": hint,
+                    })
 
             # Fast negative path: if only weak dense/vector channels matched and there is no
             # lexical/exact/synonym evidence, avoid expensive rerank and return a clear miss.
@@ -1447,7 +1482,7 @@ class Searcher:
             try:
                 rows = execute(
                     self.db,
-                    f"SELECT ->{table}->card.{{id, name, syntax, kind, is_readonly}} AS items "
+                    f"SELECT ->{table}->card.{{id, name, syntax, kind, is_readonly, type_name}} AS items "
                     f"FROM ONLY $id",
                     {"id": record},
                 )
@@ -1458,6 +1493,7 @@ class Searcher:
                     if not isinstance(item, dict) or not item.get("name"):
                         continue
                     plain = _display_member(_plain(item))
+                    plain.pop("type_name", None)
                     member_name = str(plain.get("name") or "").strip()
                     if not member_name or _is_junk_name(member_name):
                         continue
@@ -1694,7 +1730,7 @@ class Searcher:
                         continue
                     try:
                         sql = (
-                            f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version, canonical_id, syntax}} AS nodes "
+                            f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version, canonical_id, syntax, type_name}} AS nodes "
                             f"FROM ONLY $id"
                         )
                         result = execute(self.db, sql, {"id": record})
@@ -1703,6 +1739,7 @@ class Searcher:
                             if isinstance(node, dict) and node.get("name"):
                                 plain = _display_member(_plain(node))
                                 plain.pop("syntax", None)
+                                plain.pop("type_name", None)
                                 # Version states of one card share a canonical_id:
                                 # collapse them so the agent sees one relation.
                                 endpoint = plain.get("canonical_id") or plain.get("id")
@@ -1790,18 +1827,20 @@ class Searcher:
                 if resolution[role] and not resolution[role]["exact"]
             ]
             if not start_rows or not end_rows:
-                miss = {
+                miss: dict[str, Any] = {
                     "found": False,
                     "resolved": resolution,
                     "auto_resolved": auto_resolved,
-                    "source": ({k: start_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if start_rows[0].get(k) is not None} if start_rows else None),
-                    "target": ({k: end_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if end_rows[0].get(k) is not None} if end_rows else None),
                     "suggestions": {
                         "source": [] if start_rows else self._suggest(source),
                         "target": [] if end_rows else self._suggest(target),
                     },
                     "hint": "Укажите точные имена/ID объектов из результатов search(); также принимаются card:/canonical ID.",
                 }
+                if start_rows:
+                    miss["source"] = {k: start_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if start_rows[0].get(k) is not None}
+                if end_rows:
+                    miss["target"] = {k: end_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if end_rows[0].get(k) is not None}
                 if auto_resolved:
                     detail = "; ".join(f"{role}: '{resolution[role]['query']}' → '{resolution[role]['name']}'" for role in auto_resolved)
                     miss["hint"] += f" Обратите внимание на неявную резолюцию: {detail}."
@@ -2170,6 +2209,30 @@ class Searcher:
                 "error": str(exc),
                 "hint": "Разрешён один read-only запрос (SELECT/INFO/SHOW/RETURN). Для изменений данных используйте сборку/администрирование, а не MCP sql.",
             }
+        # Documented convenience query: SurrealQL has no DISTINCT ... FROM,
+        # and manifest stores versions as an array. Answer it programmatically
+        # from the loaded manifest instead of returning a confusing parse error.
+        distinct_versions = re.fullmatch(
+            r"\s*SELECT\s+DISTINCT\s+version\s+FROM\s+manifest\s*(?:LIMIT\s+(\d+))?\s*;?\s*",
+            query,
+            re.IGNORECASE,
+        )
+        if distinct_versions:
+            available = list(getattr(self, "versions", []) or [])
+            requested = int(distinct_versions.group(1)) if distinct_versions.group(1) else None
+            truncated = requested is not None and len(available) > requested
+            rows = [{"version": v} for v in (available[:requested] if requested is not None else available)]
+            return {
+                "ok": True,
+                "query": query,
+                "rows": rows,
+                "count": len(rows),
+                "truncated": truncated,
+                "note": (
+                    "SurrealQL не поддерживает SELECT DISTINCT ... FROM manifest; "
+                    "запрос обработан программно по manifest.versions[].version."
+                ),
+            }
         # Common agent trap: count() without GROUP ALL returns 1 per row.
         ql = query.lower()
         rewrite_note = None
@@ -2200,7 +2263,10 @@ class Searcher:
                 out = _plain(raw)
             except Exception as exc:
                 msg = str(exc)
-                hint = "Проверьте синтаксис SurrealQL и имена таблиц/полей (card, relation_meta, manifest, synonym, has_method, returns_type, ...)."
+                hint = (
+                    "Проверьте синтаксис SurrealQL и имена таблиц/полей (card, relation_meta, manifest, synonym, has_method, returns_type, ...). "
+                    "Для кириллических имён полей и псевдонимов используйте backticks (`Имя`) или ASCII-псевдоним (AS total)."
+                )
                 if 'parse' in msg.lower() or 'syntax' in msg.lower():
                     hint = "Синтаксическая ошибка SurrealQL. " + hint
                 resp = {"ok": False, "is_error": True, "error": msg, "query": query, "hint": hint}

@@ -447,3 +447,46 @@ platform-help eval --db data/db --sidecar data/sidecar \
 Новые тесты: `test_edges_uses_literal_limit_and_is_cached`,
 `test_object_result_is_cached`, `test_collection_arguments_are_russian_structured_errors`;
 `ruff` и `pytest` зелёные (136 test).
+
+## ux20 (8.3.27.2490-ux20): честный path-miss
+
+Независимый аудит ux19 нашёл регрессию: `graph(mode="path")` с неразрешимым
+`source` или `target` падал с `isError=true` и английским текстом без
+`structuredContent`. Исправлено без пересборки данных:
+
+* если одна из точек не разрешена, поле `source`/`target` больше не
+  подставляется со значением `null`; объект добавляется в ответ только если
+  найден;
+* `GraphPayload.source/target` расширены до `Any` (`NotRequired`), чтобы
+  схема отражала реальные miss-ответы;
+* добавлен тест `test_path_miss_returns_structured_russian_result`.
+
+Живой аудит ux20: 9/10, блокеров и регрессий нет; 6/6 path-miss кейсов дают
+`isError=false`, структурированный русский ответ и `found=false`. Образ:
+`ghcr.io/grevinden/platform-help:8.3.27.2490-ux20`, digest
+`sha256:dba32c9fc2e7a99fe47aeb698c972654b1ff018258e2e14bd60e396eb9e96c6e`.
+
+## ux21 (8.3.27.2490-ux21): последние замечания аудита ux20
+
+Аудит ux20 (9/10) оставил четыре немешающих, но проверяемых дефекта. Все
+исправлены программно, без разрушительного `build`:
+
+* **Полный шаблон параметризованного члена.** `name_template` больше не равно
+  обрезанному `<Имя`; он восстанавливается из суффикса `type_name`
+  (например `<Имя справочника>`). Если восстановить нельзя — поле не
+  включается в ответ, а не несёт ложное значение. Проекции `neighbors` и `members` читают `type_name`
+  и удаляют его из ответа, чтобы формат остался прежним.
+* **Версия вне списка.** `search` отвергает неизвестную версию до векторного
+  поиска и возвращает `available_versions` и перечень в русском `hint`.
+* **`SELECT DISTINCT version FROM manifest`** теперь обрабатывается программно
+  по `manifest.versions[].version`: `ok=true`, строки `{version}` и корректный
+  `truncated` для `LIMIT`. Документация обновлена.
+* **`sql` parse-hint** явно рекомендует backticks или ASCII-псевдоним для
+  кириллических имён/псевдонимов.
+
+Новые/обновлённые тесты: `test_display_member_omits_template_when_it_cannot_be_restored`,
+`test_sql_distinct_version_from_manifest_is_supported`,
+`test_search_unknown_version_lists_available_versions_without_embedding`,
+проверки полного шаблона в `test_graph_neighbors_restores_parameterized_member_names`
+и `test_edges_loads_syntax_to_restore_endpoint_names`, обновлённая проверка
+схемы `search`. `ruff` и `pytest` зелёные.

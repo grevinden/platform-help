@@ -408,6 +408,8 @@ def test_wrong_type_arguments_stay_in_russian_contract() -> None:
 def test_output_schemas_cover_real_payload_keys() -> None:
     mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
     tools = {t.name: t for t in mcp._tool_manager.list_tools()}
+    search = set(tools["search"].fn_metadata.output_schema["properties"])
+    assert {"ok", "query", "results", "versions", "available_versions", "hint", "truncated"} <= search
     obj = set(tools["object"].fn_metadata.output_schema["properties"])
     assert {"found", "object", "members", "types", "changed", "version_note", "parent_found",
             "member_suggestions", "suggestions", "hint", "alias_used", "alias_of", "ambiguous"} <= obj
@@ -416,6 +418,29 @@ def test_output_schemas_cover_real_payload_keys() -> None:
             "truncated", "relations_scanned", "hint", "source", "target", "name",
             "suggestions", "parent_found", "member_suggestions",
             "member_suggestions_names"} <= gr
+
+
+def test_path_miss_returns_structured_russian_result() -> None:
+    class FakeSearcher:
+        versions = ["8.3.27.2490"]
+        def path(self, source, target):
+            return {
+                "found": False,
+                "resolved": {"source": {"query": source, "name": "Не то", "exact": False}, "target": None},
+                "auto_resolved": ["source"],
+                "suggestions": {"source": [], "target": ["ТаблицаЗначений"]},
+                "hint": "Укажите точные имена/ID объектов из результатов search().",
+            }
+    mcp = create_server(FakeSearcher())  # type: ignore[arg-type]
+    result = _call(mcp._tool_manager.get_tool("graph"), {"mode": "path", "source": "НечтоНесуществующееXYZ", "target": "ТаблицаЗначений"})
+    assert result.is_error is False, result
+    assert result.structured_content is not None
+    assert result.structured_content.get("found") is False
+    # When not resolved, source/target may be omitted (avoids null in object-typed schema).
+    if "source" in result.structured_content:
+        assert result.structured_content.get("source") is None or isinstance(result.structured_content.get("source"), dict)
+    if "target" in result.structured_content:
+        assert result.structured_content.get("target") is None or isinstance(result.structured_content.get("target"), dict)
 
 
 def test_collection_arguments_are_russian_structured_errors() -> None:
