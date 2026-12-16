@@ -368,3 +368,38 @@ def test_search_cache_meta_follows_current_request_limit() -> None:
 
     negative = searcher.search("поиск строк", limit=-5)
     assert "limit=-5" in negative["hint"]
+
+
+def test_wrong_type_arguments_stay_in_russian_contract() -> None:
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher.manifest = {}
+    searcher.search = lambda query, **kw: {"query": query, "results": [], "versions": []}
+    searcher.object = lambda name, version=None: {"name": name, "found": False}
+    searcher.sql = lambda query: {"ok": True, "rows": [], "count": 0, "truncated": False, "query": query}
+    searcher.neighbors = lambda *a, **kw: {"edges": []}
+    mcp = create_server(searcher)
+
+    r = _call(mcp._tool_manager.get_tool("search"), {"query": "ТаблицаЗначений", "limit": None})
+    assert r.is_error is False and r.structured_content is not None
+    assert r.structured_content["ok"] is True
+
+    r = _call(mcp._tool_manager.get_tool("object"), {"name": 12345})
+    assert r.is_error is False and r.structured_content["name"] == "12345"
+
+    r = _call(mcp._tool_manager.get_tool("sql"), {"query": 42})
+    assert r.is_error is False and r.structured_content["query"] == "42"
+
+    r = _call(mcp._tool_manager.get_tool("graph"), {"mode": "neighbors", "name": 77, "limit": None})
+    assert r.is_error is False and r.structured_content is not None
+
+
+def test_output_schemas_cover_real_payload_keys() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    tools = {t.name: t for t in mcp._tool_manager.list_tools()}
+    obj = set(tools["object"].fn_metadata.output_schema["properties"])
+    assert {"found", "object", "members", "types", "changed", "version_note", "parent_found",
+            "member_suggestions", "suggestions", "hint", "alias_used", "alias_of", "ambiguous"} <= obj
+    gr = set(tools["graph"].fn_metadata.output_schema["properties"])
+    assert {"ok", "found", "object", "edges", "similar", "path", "length", "total_edges",
+            "truncated", "relations_scanned", "hint"} <= gr

@@ -789,3 +789,79 @@ def test_sql_quoted_cyrillic_alias_has_russian_error(monkeypatch):
         assert result["ok"] is False
         assert "backticks" in result["error_ru"]
 
+
+def _seed_parameterized(db_path, sidecar_path):
+    _seed(db_path, sidecar_path)
+    db = connect(db_path)
+    base = {
+        "version": "8.3.27.2490", "versions": ["8.3.27.2490"],
+        "canonical_id": "", "keys": [], "search_text": "", "name_words": "",
+        "title_text": "", "embedding_text": "", "description": "",
+    }
+    cards = [
+        dict(base, id="card_pm_type", kind="type", name="СправочникМенеджер",
+             english_name="CatalogManager", canonical_id="k0000000000000010",
+             keys=["справочникменеджер", "catalogmanager"], title_text="СправочникМенеджер",
+             embedding_text="СправочникМенеджер"),
+        dict(base, id="card_pm_tmpl", kind="type", name="СправочникМенеджер.<Имя справочника>",
+             canonical_id="k0000000000000011", keys=["справочникменеджер.<имя справочника>"],
+             title_text="СправочникМенеджер.<Имя справочника>",
+             embedding_text="СправочникМенеджер.<Имя справочника>"),
+        dict(base, id="card_pm_method", kind="method", name="<Имя",
+             type_name="СправочникМенеджер.<Имя справочника>", parent_id="card_pm_tmpl",
+             syntax="НайтиПоКоду(<Код>, <ПоискПоПолномуКоду>)",
+             canonical_id="k0000000000000012", keys=["найтипокоду", "findbycode"],
+             title_text="<Имя", embedding_text="НайтиПоКоду"),
+    ]
+    for c in cards:
+        execute(db, "CREATE card CONTENT $row", {"row": prepare_card(c)})
+    execute(
+        db,
+        "LET $t = (SELECT VALUE id FROM card WHERE name='СправочникМенеджер.<Имя справочника>' LIMIT 1)[0];"
+        "LET $m = (SELECT VALUE id FROM card WHERE name='<Имя' LIMIT 1)[0];"
+        "RELATE $t->has_method->$m SET key='kpm', label='метод типа', role='membership', "
+        "weight=1.0, evidence='field', version='8.3.27.2490', versions=['8.3.27.2490'];",
+    )
+    db.close()
+
+
+def test_parameterized_members_get_real_name_from_syntax(tmp_path):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed_parameterized(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        r = s.object("СправочникМенеджер.<Имя справочника>")
+        assert r["found"] is True
+        names = [m["name"] for m in r["members"]["methods"]]
+        assert "НайтиПоКоду" in names, names
+        assert "<Имя" not in names
+        m = next(m for m in r["members"]["methods"] if m["name"] == "НайтиПоКоду")
+        assert m.get("parameterized") is True and m.get("name_template") == "<Имя"
+
+        resolved = s.object("СправочникМенеджер.<Имя справочника>.НайтиПоКоду")
+        assert resolved["found"] is True, resolved
+        assert resolved["object"]["name"] == "НайтиПоКоду"
+
+        bare = s.object("СправочникМенеджер")
+        assert bare["found"] is True
+        assert bare["members"]["methods"] == []
+        assert bare.get("hint") and "параметризован" in bare["hint"]
+    finally:
+        s.close()
+
+
+def test_search_bare_identifier_typo_has_suggestion():
+    import threading
+
+    s = object.__new__(Searcher)
+    s.versions = ["8.3.27.2490"]
+    s._lock = threading.RLock()
+    s._miss_cache = {}
+    s._positive_cache = {}
+    s._lexical_probe = lambda q: (False, False)
+    s._suggest = lambda q, limit=5: ["Скопировать"]
+    r = s.search("Скопироват")
+    assert r["results"] == []
+    assert "Скопировать" in (r.get("suggestions") or []), r
+

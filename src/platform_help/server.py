@@ -27,6 +27,27 @@ SEARCH_KINDS = ("type", "method", "property", "constructor", "global_function", 
 GRAPH_MODES = ("neighbors", "similar", "path", "edges")
 GRAPH_DIRECTIONS = ("both", "in", "out")
 
+
+def _text(value: Any) -> str | None:
+    """Normalize LLM client input before validation; keep errors in Russian."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    return None
+
+
+def _integer(value: Any, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class SQLResult(TypedDict):
     """Stable structured contract returned by the ``sql`` tool."""
 
@@ -61,6 +82,10 @@ class ObjectPayload(TypedDict):
     found: bool
     # found=False is a legitimate miss, not a tool failure: keep ok=true and mark it explicitly.
     resolved: NotRequired[bool]
+    changed: NotRequired[bool]
+    version_note: NotRequired[dict[str, Any]]
+    parent_found: NotRequired[dict[str, Any]]
+    member_suggestions: NotRequired[list[Any]]
     name: NotRequired[str]
     object: NotRequired[dict[str, Any]]
     owner: NotRequired[Any]
@@ -83,7 +108,17 @@ class ObjectPayload(TypedDict):
 class GraphPayload(TypedDict):
     ok: bool
     query: NotRequired[str]
+    found: NotRequired[bool]
+    object: NotRequired[dict[str, Any]]
     edges: NotRequired[list[Any]]
+    similar: NotRequired[list[Any]]
+    path: NotRequired[list[Any]]
+    length: NotRequired[int]
+    total_edges: NotRequired[int]
+    truncated: NotRequired[bool]
+    relations_scanned: NotRequired[list[str]]
+    available_relations: NotRequired[list[str]]
+    errors: NotRequired[list[Any]]
     hint: NotRequired[str]
     warning: NotRequired[str]
     is_error: NotRequired[bool]
@@ -159,10 +194,10 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
     @mcp.tool(structured_output=True, annotations=annotations)
     def search(
-        query: str | None = None,
-        limit: int = 8,
-        version: str | None = None,
-        kind: str | None = None,
+        query: Any = None,
+        limit: Any = 8,
+        version: Any = None,
+        kind: Any = None,
     ) -> Annotated[CallToolResult, SearchPayload]:
         """Гибридный поиск по справке; результат сразу по всем версиям платформы.
 
@@ -172,7 +207,9 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             version: ограничить одной версией платформы (например 8.3.27.2490).
             kind: type, method, property, constructor, global_function или example.
         """
-        if query is None or not str(query).strip():
+        query, version, kind = _text(query), _text(version), _text(kind)
+        limit = _integer(limit, 8)
+        if query is None or not query.strip():
             return _result(
                 {
                     "error": "Пустой запрос search(). Укажите имя объекта, 'Тип.Метод', фрагмент кода или ключевые слова 1С.",
@@ -184,6 +221,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             return _result(
                 {
                     "error": f"Неизвестный kind='{kind}'. Допустимые значения: {', '.join(SEARCH_KINDS)}.",
+                    "query": query,
                     "hint": "Уберите kind или повторите поиск с корректным видом объекта.",
                 },
                 kind="search",
@@ -191,14 +229,15 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         return _result(searcher.search(query, limit=limit, version=version, kind=kind), kind="search")
 
     @mcp.tool(structured_output=True, annotations=annotations)
-    def object(name: str | None = None, version: str | None = None) -> Annotated[CallToolResult, ObjectPayload]:
+    def object(name: Any = None, version: Any = None) -> Annotated[CallToolResult, ObjectPayload]:
         """Всё окружение объекта: сигнатура, параметры, члены, примеры, связи, история.
 
         Args:
             name: точное имя, путь `Тип.Метод`, английское имя, `card:...` ID или canonical_id из search().
             version: версия, из которой брать основное состояние (по умолчанию новая).
         """
-        if name is None or not str(name).strip():
+        name, version = _text(name), _text(version)
+        if name is None or not name.strip():
             return _result(
                 {
                     "error": "Пустое имя object(). Укажите точное имя, 'Тип.Метод', английское имя, card:... ID или canonical_id.",
@@ -210,14 +249,14 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
     @mcp.tool(structured_output=True, annotations=annotations)
     def graph(
-        mode: str = "neighbors",
-        name: str | None = None,
-        source: str | None = None,
-        target: str | None = None,
-        query: str | None = None,
-        relation: str | None = None,
-        direction: str = "both",
-        limit: int = 20,
+        mode: Any = "neighbors",
+        name: Any = None,
+        source: Any = None,
+        target: Any = None,
+        query: Any = None,
+        relation: Any = None,
+        direction: Any = "both",
+        limit: Any = 20,
     ) -> Annotated[CallToolResult, GraphPayload]:
         """Связи графа: соседи, похожие, путь, поиск по рёбрам.
 
@@ -233,6 +272,10 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             direction: направление обхода для neighbors.
             limit: предел числа результатов.
         """
+        mode, direction = _text(mode) or "neighbors", _text(direction) or "both"
+        name, source, target = _text(name), _text(source), _text(target)
+        query, relation = _text(query), _text(relation)
+        limit = _integer(limit, 20)
         if mode not in GRAPH_MODES:
             return _result(
                 {
@@ -266,7 +309,7 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         return _result(searcher.edges(query, limit=limit, relation=relation), kind="graph")
 
     @mcp.tool(structured_output=True, annotations=annotations)
-    def sql(query: str | None = None) -> Annotated[CallToolResult, SQLResult]:
+    def sql(query: Any = None) -> Annotated[CallToolResult, SQLResult]:
         """Read-only SurrealQL по таблицам card, manifest, synonym, relation_meta и связям.
 
         Возвращает тот же JSON-объект и в text content, и в structuredContent:
@@ -276,7 +319,8 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
         Пример: SELECT name, syntax FROM card WHERE kind = 'method' AND version = '8.3.27.2490' LIMIT 5.
         """
-        if query is None or not str(query).strip():
+        query = _text(query)
+        if query is None or not query.strip():
             return _result(
                 {
                     "error": "Пустой SQL-запрос. Передайте read-only SELECT/INFO/SHOW/RETURN.",

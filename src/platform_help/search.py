@@ -81,6 +81,27 @@ def _is_junk_name(name: str | None) -> bool:
     return bool(_JUNK_NAME_RE.search(n)) or n.startswith("<") or n.endswith(">")
 
 
+def _display_member(item: dict[str, Any]) -> dict[str, Any]:
+    """Give placeholder member cards ('<Имя') a usable name from their syntax.
+
+    The corpus stores methods of parameterized types under a template owner with
+    name '<Имя'; the real method name is the head of `syntax`, e.g. 'Прочитать()'.
+    This is a PROGRAMMATIC fix only: the corpus is never rebuilt or edited.
+    """
+    raw = str(item.get("name") or "").strip()
+    syntax = str(item.get("syntax") or "").strip()
+    if not raw.startswith("<") or not syntax:
+        return item
+    head = re.split(r"[(<\s]", syntax, maxsplit=1)[0].strip()
+    if not re.fullmatch(r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*", head):
+        return item
+    out = dict(item)
+    out["name"] = head
+    out["name_template"] = raw
+    out["parameterized"] = True
+    return out
+
+
 # Cross-language lexical bridges for frequent agent prose queries (EN -> RU 1С terms).
 # These are programmatic query-expansion hints, not edits to the data corpus.
 CROSS_LANG_HINTS: list[tuple[tuple[str, ...], str]] = [
@@ -729,6 +750,11 @@ class Searcher:
             cached_ok = self._positive_cache.get(pos_key)
             if cached_ok is not None:
                 return dict(cached_ok)
+            # Cheap negative answers are cached too: repeated bare-identifiers
+            # must not pay for embeddings/FTS a second time.
+            cached_miss = self._miss_cache.get(miss_key)
+            if cached_miss is not None:
+                return dict(cached_miss)
         # Cheap, data-driven misses. No fixed whitelist of «known words»: valid 1С names
         # are checked against the database itself (exact/FTS/trigram), and only an
         # identifier-shaped query with zero lexical candidates is rejected early.
@@ -744,7 +770,7 @@ class Searcher:
             any_lex, strong_lex = self._lexical_probe(query)
             if not any_lex or (not strong_lex and self._weak_candidate_score(query) < 0.5):
                 return self._remember_miss(miss_key, {
-                    "query": query, "results": [], "suggestions": self._suggest(query) if any_lex else [], "versions": self.versions,
+                    "query": query, "results": [], "suggestions": self._suggest(query), "versions": self.versions,
                     "hint": "Имя не найдено в справке. Проверьте написание или используйте search() с более коротким фрагментом/ключевыми словами 1С.",
                 })
         cross_terms = _cross_lang_terms(query)
@@ -1112,7 +1138,10 @@ class Searcher:
                 "hint": "Например: object('ТаблицаЗначений.НайтиСтроки') или object('card:t028e6a54b9d0729b').",
             }
         with self._lock:
-            rows = self._find_object(name, version=version)
+            rows = [
+                _display_member(row) if str(row.get("name") or "").startswith("<") else row
+                for row in self._find_object(name, version=version)
+            ]
             if not rows:
                 hint = "Укажите точное имя, Type.Member, английское имя, card:... ID или canonical_id из результатов search()."
                 if len(name) <= 6:
@@ -1206,6 +1235,26 @@ class Searcher:
                     }
             record = RecordID("card", primary["id"].split(":", 1)[1])
             members = self._members(record, primary)
+            template_hint = None
+            if members and not any(members.values()):
+                prefix = f"{primary.get('name') or ''}.<"
+                try:
+                    counts = []
+                    for table in ("has_method", "has_property"):
+                        cr = execute(
+                            self.db,
+                            f"SELECT count() AS n FROM {table} "
+                            "WHERE in.name IS NOT NONE AND string::starts_with(in.name, $p) GROUP ALL",
+                            {"p": prefix},
+                        )
+                        counts.append(int((cr[0][0].get("n") if cr and cr[0] else 0) or 0))
+                    if sum(counts):
+                        template_hint = (
+                            f"У типа '{primary.get('name')}' члены описаны в параметризованных формах "
+                            "(например 'Тип.<Имя …>'); уточните конкретный тип или используйте object('Тип.Метод')."
+                        )
+                except Exception:
+                    template_hint = None
             examples = self._examples(record)
             see_also = self._see_also(record)
             types = self._types(record)
@@ -1226,6 +1275,8 @@ class Searcher:
                 "versions": versions,
                 "changed": len(versions) > 1,
             }
+            if template_hint and not payload.get("hint"):
+                payload["hint"] = template_hint
             if version_note:
                 payload["version_note"] = version_note
             distinct: dict[str, dict[str, Any]] = {}
@@ -1317,6 +1368,23 @@ class Searcher:
                 {"member": member, "parent": parent, "parent_alias": parent_alias, "version": version},
             )
             found = [_plain(row) for row in (rows[0] if rows else [])]
+            if not found:
+                # Parameterized types store members as '<Имя' cards with the real
+                # name in `syntax` (e.g. 'Прочитать()'). Resolve them by that
+                # signature instead of returning a misleading miss.
+                rows = execute(
+                    self.db,
+                    f"SELECT {CARD_FIELDS} FROM card WHERE syntax IS NOT NONE "
+                    f"AND string::starts_with(syntax, $call) "
+                    f"AND type_name IS NOT NONE "
+                    f"AND (type_name = $parent OR type_name = $parent_alias OR string::starts_with(type_name, $tprefix)) "
+                    f"{'AND $version IN versions' if version else ''} LIMIT 40",
+                    {
+                        "call": member + "(", "parent": parent, "parent_alias": parent_alias,
+                        "tprefix": parent + ".<", "version": version,
+                    },
+                )
+                found = [_plain(row) for row in (rows[0] if rows else [])]
         if found:
             exact = [
                 row
@@ -1370,9 +1438,18 @@ class Searcher:
                 for item in items:
                     if not isinstance(item, dict) or not item.get("name"):
                         continue
-                    plain = _plain(item)
+                    plain = _display_member(_plain(item))
+                    member_name = str(plain.get("name") or "").strip()
+                    if not member_name or _is_junk_name(member_name):
+                        continue
                     sid = str(plain.get("id") or "")
-                    k = sid or f"{plain.get('kind')}:{plain.get('name')}:{plain.get('syntax')}"
+                    # Template cards for different parameterizations share the
+                    # same method name/syntax; collapse them for the agent.
+                    k = (
+                        f"{plain.get('kind')}:{member_name}:{plain.get('syntax')}"
+                        if plain.get("parameterized")
+                        else sid or f"{plain.get('kind')}:{member_name}:{plain.get('syntax')}"
+                    )
                     if k in seen:
                         continue
                     seen.add(k)
@@ -2021,6 +2098,13 @@ class Searcher:
             if relation and relation not in EDGE_LABELS:
                 result["warning"] = f"Неизвестная связь '{relation}', просмотрены все связи"
                 result["available_relations"] = RELATION_TABLES
+            if found and re.search(r"параметр|param", q, re.IGNORECASE):
+                prop_hits = sum(1 for e in found if e.get("relation") == "has_property")
+                if prop_hits >= max(2, len(found) // 2):
+                    result["hint"] = (
+                        "edges ищет по тексту связи, а не по составу параметров. Для параметров "
+                        "используйте relation='param_type' или object('Тип') → types.params."
+                    )
             if not found:
                 result["hint"] = (
                     "Совпадений по тексту связей нет. Попробуйте короче фразу на русском/английском (например 'возвращает ТаблицаЗначений'), "
@@ -2087,8 +2171,13 @@ class Searcher:
                         "Исходное сообщение движка сохранено в error."
                     )
                 elif not re.search(r"[А-Яа-яЁё]", msg):
+                    lead = (
+                        "Синтаксическая ошибка SurrealQL."
+                        if "parse" in msg.lower() or "syntax" in msg.lower()
+                        else "Ошибка выполнения SurrealQL."
+                    )
                     resp["error_ru"] = (
-                        "Ошибка выполнения SurrealQL. Проверьте синтаксис, имена таблиц/полей и типы значений. "
+                        f"{lead} Проверьте синтаксис, имена таблиц/полей и типы значений. "
                         "Исходное сообщение движка сохранено в error."
                     )
                 return resp

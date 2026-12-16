@@ -382,3 +382,36 @@ platform-help eval --db data/db --sidecar data/sidecar \
 
 Проверено: `ruff` и `pytest` зелёные; живой JSON-RPC smoke на новой версии;
 образ опубликован с подтверждённым digest.
+
+
+## ux18 (8.3.27.2490-ux18): члены параметризованных типов и устойчивый контракт
+
+Аудит ux17 (9/10, блокеров и регрессий нет) нашёл четыре новых пункта. Все
+исправления программные: корпус и production-база не пересобирались.
+
+* **Члены параметризованных типов.** В справке 1С методы типов вида
+  `СправочникМенеджер.<Имя справочника>` хранятся как карточки с именем
+  `<Имя>; настоящее имя метода лежит в начале `syntax` (`НайтиПоКоду(<Код>)`).
+  Теперь `object()` показывает такое имя с полями `parameterized:true` и
+  `name_template`, путь `Тип.Метод` резолвится по сигнатуре, а при пустом
+  списке членов базового типа выдаётся `hint` про параметризованную форму.
+* **Подсказки в `search()`.** Ранний miss-путь для одиночного идентификатора
+  теперь всегда вызывает `_suggest()`, поэтому `НаитиСтроки` подсказывает
+  верное имя так же, как `object()`. Повторные мусорные запросы попадают в
+  miss-кэш и не платят за вложения повторно.
+* **`outputSchema` дополнен** реально возвращаемыми ключами: `changed`,
+  `version_note`, `parent_found`, `member_suggestions` (object) и
+  `found`, `object`, `similar`, `path`, `length`, `total_edges`,
+  `truncated`, `relations_scanned` (graph).
+* **Аргументы не того типа** (включая `null` для `limit` и числа вместо имени)
+  нормализуются до валидации: ответ остаётся русским и содержит
+  `structuredContent`, а не английский текст pydantic.
+* Мелкое: `query` эхом возвращается в ошибке `kind=bogus`; формулировки
+  `error_ru` унифицированы; `edges` с запросом про параметры получает hint
+  про `relation='param_type'`.
+
+Добавлены тесты `test_parameterized_members_get_real_name_from_syntax`,
+`test_search_bare_identifier_typo_has_suggestion`,
+`test_wrong_type_arguments_stay_in_russian_contract` и
+`test_output_schemas_cover_real_payload_keys`; `ruff` и `pytest` зелёные
+(131 test).
