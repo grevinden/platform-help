@@ -202,7 +202,8 @@ def test_tool_argument_validation_is_russian_and_structured() -> None:
 def test_search_positive_results_are_cached() -> None:
     searcher = object.__new__(Searcher)
     searcher.versions = ["8.3.27.2490"]
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._miss_cache = {}
     searcher._positive_cache = {}
     calls: list[str] = []
@@ -228,7 +229,8 @@ def test_search_positive_results_are_cached() -> None:
 def test_overloaded_method_hint_is_data_driven() -> None:
     searcher = object.__new__(Searcher)
     searcher.versions = ["8.3.27.2490"]
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._miss_cache = {}
     searcher._positive_cache = {}
     hits = {
@@ -254,7 +256,8 @@ def test_overloaded_method_hint_is_data_driven() -> None:
 
 def test_path_reports_auto_resolution() -> None:
     searcher = object.__new__(Searcher)
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._find_object = lambda name, **kw: (
         [{"id": "card:2", "name": "Синий"}] if name == "B" else [{"id": "card:1", "name": "A"}]
     )
@@ -267,7 +270,8 @@ def test_path_reports_auto_resolution() -> None:
 def test_method_intent_ranks_methods_above_properties() -> None:
     searcher = object.__new__(Searcher)
     searcher.versions = ["8.3.27.2490"]
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._miss_cache = {}
     searcher._positive_cache = {}
     hits = {
@@ -297,7 +301,8 @@ def test_method_intent_ranks_methods_above_properties() -> None:
 def test_method_intent_loads_low_ranked_methods() -> None:
     searcher = object.__new__(Searcher)
     searcher.versions = ["8.3.27.2490"]
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._miss_cache = {}
     searcher._positive_cache = {}
     hits = {
@@ -332,7 +337,8 @@ def test_method_intent_loads_low_ranked_methods() -> None:
 def test_search_cache_meta_follows_current_request_limit() -> None:
     searcher = object.__new__(Searcher)
     searcher.versions = ["8.3.27.2490"]
-    searcher._lock = __import__("threading").RLock()
+    searcher._cache_lock = __import__("threading").RLock()
+    searcher._db_lock = __import__("threading").RLock()
     searcher._miss_cache = {}
     searcher._positive_cache = {}
     searcher._collect = lambda query, **kw: (

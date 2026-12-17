@@ -755,8 +755,10 @@ def test_search_limit_cap_has_explicit_note(tmp_path):
 def test_suggestions_skip_exact_query_and_rank_typo_candidates(monkeypatch):
     searcher = object.__new__(Searcher)
     searcher.db = object()
+    searcher._cache_lock = __import__('threading').RLock()
+    searcher._db_lock = __import__('threading').RLock()
 
-    def fake_execute(_db, _sql, params=None):
+    def fake_execute(_db, _sql, params=None, *, lock=None):
         q = str((params or {}).get("q", "")).lower().replace("ё", "е")
         if q == "таблицазначений":
             return [[{"name": "ТаблицаЗначений", "score": 1.0}, {"name": "ТаблицаЗначенийКолонки", "score": 0.5}]]
@@ -780,7 +782,8 @@ def test_sql_quoted_cyrillic_alias_has_russian_error(monkeypatch):
 
     searcher = object.__new__(Searcher)
     searcher.db = object()
-    searcher._lock = threading.RLock()
+    searcher._cache_lock = threading.RLock()
+    searcher._db_lock = threading.RLock()
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("Parse error: Unexpected token")
@@ -869,7 +872,8 @@ def test_sql_distinct_version_from_manifest_is_supported():
 
     s = object.__new__(Searcher)
     s.versions = ["8.3.10.2772", "8.3.18.1959", "8.3.27.2490"]
-    s._lock = threading.RLock()
+    s._cache_lock = threading.RLock()
+    s._db_lock = threading.RLock()
     result = s.sql("SELECT DISTINCT version FROM manifest")
     assert result["ok"] is True
     assert [row["version"] for row in result["rows"]] == s.versions
@@ -884,7 +888,8 @@ def test_search_unknown_version_lists_available_versions_without_embedding():
 
     s = object.__new__(Searcher)
     s.versions = ["8.3.10.2772", "8.3.18.1959", "8.3.27.2490"]
-    s._lock = threading.RLock()
+    s._cache_lock = threading.RLock()
+    s._db_lock = threading.RLock()
     s._miss_cache = {}
     s._positive_cache = {}
     calls: list[Any] = []
@@ -901,7 +906,8 @@ def test_search_bare_identifier_typo_has_suggestion():
 
     s = object.__new__(Searcher)
     s.versions = ["8.3.27.2490"]
-    s._lock = threading.RLock()
+    s._cache_lock = threading.RLock()
+    s._db_lock = threading.RLock()
     s._miss_cache = {}
     s._positive_cache = {}
     s._lexical_probe = lambda q: (False, False)
@@ -917,7 +923,7 @@ def test_edges_uses_literal_limit_and_is_cached(monkeypatch, tmp_path):
     original = mod.execute
     seen: list[tuple[str, Any]] = []
 
-    def wrapped(db, sql, params=None):
+    def wrapped(db, sql, params=None, *, lock=None):
         seen.append((str(sql), params))
         return original(db, sql, params)
 
@@ -963,7 +969,7 @@ def test_edges_loads_syntax_to_restore_endpoint_names(monkeypatch, tmp_path):
     original = mod.execute
     seen: list[str] = []
 
-    def wrapped(db, sql, params=None):
+    def wrapped(db, sql, params=None, *, lock=None):
         text = str(sql)
         seen.append(text)
         if "search::score(1)" in text and "$q" in text:
@@ -998,7 +1004,7 @@ def test_object_result_is_cached(monkeypatch, tmp_path):
     original = mod.execute
     calls = []
 
-    def wrapped(db, sql, params=None):
+    def wrapped(db, sql, params=None, *, lock=None):
         calls.append(str(sql))
         return original(db, sql, params)
 

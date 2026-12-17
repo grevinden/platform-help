@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -201,8 +202,11 @@ def connect(path: str | Path) -> Surreal:
     return db
 
 
-def execute(db: Surreal, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
-    return db.query(sql, params or None).execute()
+def execute(db: Surreal, sql: str, params: dict[str, Any] | None = None, *, lock: threading.RLock | None = None) -> list[Any]:
+    if lock is None:
+        return db.query(sql, params or None).execute()
+    with lock:
+        return db.query(sql, params or None).execute()
 
 
 def define_schema(db: Surreal) -> None:

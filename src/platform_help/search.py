@@ -326,7 +326,15 @@ class Searcher:
         self.versions: list[str] = [
             item["version"] for item in self.manifest.get("versions") or []
         ]
-        self._lock = threading.RLock()
+        # Concurrency model (docs/PLAN.md, «Модель параллелизма»):
+        # _cache_lock guards only the small in-memory caches (microsecond sections);
+        # _db_lock serializes round-trips of the single shared SurrealKV connection
+        # (a second connection to the same path cannot be opened). Embedding/rerank
+        # HTTP calls and CPU-heavy fusion/group work run outside both locks, so a
+        # slow vector search never blocks sql()/object()/graph().
+        self._cache_lock = threading.RLock()
+        self._db_lock = threading.RLock()
+        self._neighbors_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
         self._card_keys = [key for key in self.sidecar.keys if not key.startswith("r")]
         self.synonyms = self._load_synonyms()
         self._miss_cache: dict[str, dict[str, Any]] = {}
@@ -336,19 +344,27 @@ class Searcher:
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:
-        with self._lock:
+        with self._db_lock:
             self.db.close()
-            if self.embed is not None:
-                self.embed.close()
+        if self.embed is not None:
+            self.embed.close()
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
+        with self._db_lock:
             return _plain(stats(self.db))
+
+    def _execute(self, query: str, params: dict[str, Any] | None = None) -> Any:
+        # Shared path for every SurrealKV query this class issues: holds _db_lock
+        # strictly for the round-trip, never across embedding/rerank network calls
+        # or CPU work. All MCP worker threads share one connection (opening a
+        # second one to the same path is impossible), and serialized round-trips
+        # keep it consistent.
+        return execute(self.db, query, params, lock=self._db_lock)
 
     def _load_synonyms(self) -> dict[str, list[str]]:
         """Russian <-> English pairs from the corpus, for query expansion."""
         try:
-            rows = execute(self.db, "SELECT term, expansion FROM synonym")
+            rows = self._execute("SELECT term, expansion FROM synonym")
         except Exception as exc:
             log.debug("synonyms: %s", exc)
             return {}
@@ -380,8 +396,7 @@ class Searcher:
 
     # -- individual channels --------------------------------------------
     def _exact(self, query: str) -> list[str]:
-        rows = execute(
-            self.db,
+        rows = self._execute(
             "SELECT id FROM card WHERE name = $q OR $ql IN keys "
             "OR string::lowercase(name) = $ql OR english_name = $q LIMIT 40",
             {"q": query, "ql": query.lower()},
@@ -398,8 +413,7 @@ class Searcher:
         return list(dict.fromkeys(found))
 
     def _fts(self, field: str, index: str, query: str, limit: int = 60) -> list[str]:
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT id, search::score(1) AS score FROM card "
             f"WHERE {field} @1@ $q ORDER BY score DESC LIMIT $k",
             {"q": query, "k": limit},
@@ -407,16 +421,14 @@ class Searcher:
         return [str(row["id"]) for row in (rows[0] if rows else [])]
 
     def _dense(self, field: str, vector: list[float], limit: int = 80) -> list[str]:
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT id FROM card WHERE {field} <|{int(limit)},200|> $v",
             {"v": vector},
         )
         return [str(row["id"]) for row in (rows[0] if rows else [])]
 
     def _dense_rows(self, field: str, vector: list[float], limit: int = 80) -> list[dict[str, Any]]:
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT id, vector::distance::knn() AS distance FROM card WHERE {field} <|{int(limit)},200|> $v",
             {"v": vector},
         )
@@ -441,8 +453,7 @@ class Searcher:
         if vector:
             for table in RELATION_TABLES:
                 try:
-                    rows = execute(
-                        self.db,
+                    rows = self._execute(
                         f"SELECT in FROM {table} WHERE embedding <|12,200|> $v",
                         {"v": vector},
                     )
@@ -451,8 +462,7 @@ class Searcher:
                     log.debug("edge vector channel %s: %s", table, exc)
         for table in RELATION_TABLES:
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT in, search::score(1) AS score FROM {table} "
                     f"WHERE text @1@ $q ORDER BY score DESC LIMIT 20",
                     {"q": query},
@@ -533,8 +543,7 @@ class Searcher:
         lookup: dict[str, Hit] = {}
         for seed in seeds:
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     "SELECT ->?->? AS out FROM ONLY $id",
                     {"id": RecordID("card", seed.id.split(":", 1)[1])},
                 )
@@ -600,8 +609,7 @@ class Searcher:
         clean_ids = [RecordID("card", item.split(":", 1)[1]) for item in ids if ":" in item]
         if not clean_ids:
             return {}
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT {CARD_FIELDS} FROM $ids",
             {"ids": clean_ids},
         )
@@ -715,19 +723,21 @@ class Searcher:
 
     def _remember_miss(self, key: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Keep a bounded cache of negative lookups to avoid repeated expensive fallback work.
-        if len(self._miss_cache) > 512:
-            self._miss_cache.clear()
-        # Store a copy: callers (the public search wrapper) annotate their own
-        # answer with request-specific meta fields, which must not leak into
-        # later cache hits with a different limit.
-        self._miss_cache[key] = dict(payload)
+        with self._cache_lock:
+            if len(self._miss_cache) > 512:
+                self._miss_cache.clear()
+            # Store a copy: callers (the public search wrapper) annotate their own
+            # answer with request-specific meta fields, which must not leak into
+            # later cache hits with a different limit.
+            self._miss_cache[key] = dict(payload)
         return payload
 
     def _remember_positive(self, key: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Fresh searches are expensive (embeddings + cross-encoder). Exact repeats are cheap.
-        if len(self._positive_cache) > 256:
-            self._positive_cache.clear()
-        self._positive_cache[key] = dict(payload)
+        with self._cache_lock:
+            if len(self._positive_cache) > 256:
+                self._positive_cache.clear()
+            self._positive_cache[key] = dict(payload)
         return payload
 
     @staticmethod
@@ -777,12 +787,10 @@ class Searcher:
             })
         miss_key = self._miss_key(query, kind=kind, version=version)
         pos_key = f"{miss_key}|{limit}"
-        with self._lock:
+        with self._cache_lock:
             cached_ok = self._positive_cache.get(pos_key)
             if cached_ok is not None:
                 return dict(cached_ok)
-            # Cheap negative answers are cached too: repeated bare-identifiers
-            # must not pay for embeddings/FTS a second time.
             cached_miss = self._miss_cache.get(miss_key)
             if cached_miss is not None:
                 return dict(cached_miss)
@@ -821,152 +829,151 @@ class Searcher:
                 "query": query, "results": [], "suggestions": [], "versions": self.versions,
                 "hint": "Запрос не содержит узнаваемых терминов справки 1С. Используйте search() с точным именем объекта/метода или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
             })
-        with self._lock:
+        with self._cache_lock:
             cached = self._miss_cache.get(miss_key)
             if cached is not None:
                 return dict(cached)
-            hits, vectors = self._collect(query, version=version)
-            # Cross-language lexical bridge: add exact/FTS channels for frequent EN->RU terms.
-            if cross_terms:
-                for i, term in enumerate(cross_terms):
-                    # Earlier/high-signal bridges (select rows -> НайтиСтроки) rank above generic ones.
-                    w = WEIGHTS["exact"] / (RRF_K + i * 4)
-                    for record in self._exact(term):
-                        hit = hits.setdefault(record, Hit(record))
-                        hit.sources = hit.sources or {}
-                        hit.sources["cross_lang"] = w
-                        hit.score += w
-                    for record in self._fts("name_words", "card_words_fts", term, limit=30):
-                        hit = hits.setdefault(record, Hit(record))
-                        hit.sources = hit.sources or {}
-                        hit.sources["cross_lang"] = WEIGHTS["ident"] / (RRF_K + 10)
-                        hit.score += WEIGHTS["ident"] / (RRF_K + 10)
+        hits, vectors = self._collect(query, version=version)
+        # Cross-language lexical bridge: add exact/FTS channels for frequent EN->RU terms.
+        if cross_terms:
+            for i, term in enumerate(cross_terms):
+                # Earlier/high-signal bridges (select rows -> НайтиСтроки) rank above generic ones.
+                w = WEIGHTS["exact"] / (RRF_K + i * 4)
+                for record in self._exact(term):
+                    hit = hits.setdefault(record, Hit(record))
+                    hit.sources = hit.sources or {}
+                    hit.sources["cross_lang"] = w
+                    hit.score += w
+                for record in self._fts("name_words", "card_words_fts", term, limit=30):
+                    hit = hits.setdefault(record, Hit(record))
+                    hit.sources = hit.sources or {}
+                    hit.sources["cross_lang"] = WEIGHTS["ident"] / (RRF_K + 10)
+                    hit.score += WEIGHTS["ident"] / (RRF_K + 10)
+        if not hits:
+            # No channel produced candidates at all: cheap miss (no expensive rerank happened).
+            return self._remember_miss(miss_key, {
+                "query": query,
+                "results": [],
+                "suggestions": self._suggest(query),
+                "hint": "Совпадений не найдено. Уточните имя/Type.Member или используйте search() с более коротким/точным запросом.",
+                "versions": self.versions,
+            })
+        if version:
+            rows = self._load_cards(list(hits))
+            for record, row in rows.items():
+                if not self._in_version(row, version):
+                    hits.pop(record, None)
             if not hits:
-                # No channel produced candidates at all: cheap miss (no expensive rerank happened).
+                # The name resolved; only the version filter failed. Spelling
+                # suggestions would be misleading here.
+                available = list(self.versions)
+                hint = "В указанной версии совпадений нет. Попробуйте без фильтра version."
+                if available:
+                    hint += f" Доступные версии: {', '.join(available)}."
+                return self._remember_miss(miss_key, {
+                    "query": query, "results": [], "suggestions": [],
+                    "versions": available, "available_versions": available, "hint": hint,
+                })
+
+        # Fast negative path: if only weak dense/vector channels matched and there is no
+        # lexical/exact/synonym evidence, avoid expensive rerank and return a clear miss.
+        lexical_channels = {"exact","synonym","ident","words","text","syntax","trigram","code","cross_lang"}
+        has_lexical = any(
+            lexical_channels.intersection((hit.sources or {}).keys())
+            for hit in hits.values()
+        )
+        if not has_lexical:
+            top = max((hit.score for hit in hits.values()), default=0.0)
+            if top < 0.03:
                 return self._remember_miss(miss_key, {
                     "query": query,
                     "results": [],
-                    "suggestions": self._suggest(query),
-                    "hint": "Совпадений не найдено. Уточните имя/Type.Member или используйте search() с более коротким/точным запросом.",
+                    "suggestions": [],
+                    "hint": "Сходство слишком слабое (возможен мусорный/нерелевантный запрос). Используйте search() с точным именем или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
                     "versions": self.versions,
                 })
-            if version:
-                rows = self._load_cards(list(hits))
-                for record, row in rows.items():
-                    if not self._in_version(row, version):
-                        hits.pop(record, None)
-                if not hits:
-                    # The name resolved; only the version filter failed. Spelling
-                    # suggestions would be misleading here.
-                    available = list(self.versions)
-                    hint = "В указанной версии совпадений нет. Попробуйте без фильтра version."
-                    if available:
-                        hint += f" Доступные версии: {', '.join(available)}."
-                    return self._remember_miss(miss_key, {
-                        "query": query, "results": [], "suggestions": [],
-                        "versions": available, "available_versions": available, "hint": hint,
-                    })
 
-            # Fast negative path: if only weak dense/vector channels matched and there is no
-            # lexical/exact/synonym evidence, avoid expensive rerank and return a clear miss.
-            lexical_channels = {"exact","synonym","ident","words","text","syntax","trigram","code","cross_lang"}
-            has_lexical = any(
-                lexical_channels.intersection((hit.sources or {}).keys())
-                for hit in hits.values()
-            )
-            if not has_lexical:
-                top = max((hit.score for hit in hits.values()), default=0.0)
-                if top < 0.03:
-                    return self._remember_miss(miss_key, {
-                        "query": query,
-                        "results": [],
-                        "suggestions": [],
-                        "hint": "Сходство слишком слабое (возможен мусорный/нерелевантный запрос). Используйте search() с точным именем или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
-                        "versions": self.versions,
-                    })
-
-            if vectors.get("colbert"):
-                self._apply_colbert(vectors["colbert"], hits)
-            self._graph_boost(hits)
-            self._rerank(query, hits)
-            ordered = sorted(hits.values(), key=lambda hit: -hit.score)
-            ql = query.lower().replace('ё','е')
-            bare = "." not in query and " " not in query.strip()
-            method_intent = _method_intent(query)
+        if vectors.get("colbert"):
+            self._apply_colbert(vectors["colbert"], hits)
+        self._graph_boost(hits)
+        self._rerank(query, hits)
+        ordered = sorted(hits.values(), key=lambda hit: -hit.score)
+        ql = query.lower().replace('ё','е')
+        bare = "." not in query and " " not in query.strip()
+        method_intent = _method_intent(query)
+        if method_intent:
+            # Method cards often score low on the first pass; they must be
+            # visible to the intent-aware sort instead of being cut at 80.
+            rows_for_order = self._load_cards([hit.id for hit in ordered])
+        else:
+            rows_for_order = self._load_cards([hit.id for hit in ordered[:80]])
+        def _rank_boost(hit: Hit) -> tuple:
+            row = rows_for_order.get(hit.id) or {}
+            name = str(row.get('name') or '')
+            nl = name.lower().replace('ё','е')
+            kindv = str(row.get('kind') or '')
+            exact = nl == ql
+            junk = _is_junk_name(name)
+            kind_pri = {'type':0,'global_function':1,'method':2,'property':2,'constructor':3,'example':4}.get(kindv,5)
+            # For bare-name exact queries prefer type/global_function; for any junk push down.
+            if bare:
+                return (0 if (exact and not junk) else 1, 1 if junk else 0, kind_pri if exact else 9, -hit.score, name.lower(), str(row.get('type_name') or '').lower())
+            # For prose, the cross-encoder is the strongest relevance signal:
+            # never let a generic kind priority (type > method) bury a top rerank hit.
+            rerank = -float((hit.sources or {}).get("rerank") or 0.0)
             if method_intent:
-                # Method cards often score low on the first pass; they must be
-                # visible to the intent-aware sort instead of being cut at 80.
-                rows_for_order = self._load_cards([hit.id for hit in ordered])
-            else:
-                rows_for_order = self._load_cards([hit.id for hit in ordered[:80]])
-            def _rank_boost(hit: Hit) -> tuple:
-                row = rows_for_order.get(hit.id) or {}
-                name = str(row.get('name') or '')
-                nl = name.lower().replace('ё','е')
-                kindv = str(row.get('kind') or '')
-                exact = nl == ql
-                junk = _is_junk_name(name)
-                kind_pri = {'type':0,'global_function':1,'method':2,'property':2,'constructor':3,'example':4}.get(kindv,5)
-                # For bare-name exact queries prefer type/global_function; for any junk push down.
-                if bare:
-                    return (0 if (exact and not junk) else 1, 1 if junk else 0, kind_pri if exact else 9, -hit.score, name.lower(), str(row.get('type_name') or '').lower())
-                # For prose, the cross-encoder is the strongest relevance signal:
-                # never let a generic kind priority (type > method) bury a top rerank hit.
-                rerank = -float((hit.sources or {}).get("rerank") or 0.0)
-                if method_intent:
-                    # Explicit «методы X»: methods must outrank properties even when the
-                    # cross-encoder preferred a property description.
-                    kind_group = 0 if kindv == 'method' else 2 if kindv == 'property' else 1
-                    return (1 if junk else 0, 1 if exact else 0, kind_group, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
-                return (1 if junk else 0, 1 if exact else 0, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
-            ordered = sorted(ordered, key=_rank_boost)
-            if kind:
-                rows = self._load_cards([hit.id for hit in ordered])
-                ordered = [hit for hit in ordered if (rows.get(hit.id) or {}).get("kind") == kind]
-                if not ordered:
-                    return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": self._suggest(query), "versions": self.versions, "hint": f"Совпадений с kind='{kind}' не найдено. Попробуйте без фильтра kind."})
-            results = self._group(ordered[: max(limit * 3, 12)])
-            # Programmatic hygiene: junk data cards (<...>, ;artifacts) never appear in top results.
-            results = [r for r in results if not _is_junk_name(r.get("name"))]
-            payload = {
-                "query": query,
-                "results": results[:limit],
-                "versions": self.versions,
-                "truncated": truncated_limit,
-            }
-            # Data-driven hint for overloaded method names in prose queries: the
-            # agent usually needs an owner type, not ten unrelated `Записать` cards.
-            owners_by_method: dict[str, set[str]] = {}
-            for group in payload["results"]:
-                if group.get("kind") != "method" or not group.get("name"):
-                    continue
-                owner = str(group.get("type_name") or group.get("owner") or "").strip()
-                if owner:
-                    owners_by_method.setdefault(group["name"], set()).add(owner)
-            overloaded = [
-                {"name": method, "owners": sorted(owners)[:8]}
-                for method, owners in sorted(owners_by_method.items())
-                if len(owners) >= 3
-            ]
-            if overloaded and " " in query:
-                payload["overloaded"] = overloaded[:3]
-                names = ", ".join(item["name"] for item in overloaded[:3])
-                first = overloaded[0]
-                sample = f"{first['owners'][0]}.{first['name']}"
+                # Explicit «методы X»: methods must outrank properties even when the
+                # cross-encoder preferred a property description.
+                kind_group = 0 if kindv == 'method' else 2 if kindv == 'property' else 1
+                return (1 if junk else 0, 1 if exact else 0, kind_group, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
+            return (1 if junk else 0, 1 if exact else 0, rerank, -hit.score, kind_pri, name.lower(), str(row.get('type_name') or '').lower())
+        ordered = sorted(ordered, key=_rank_boost)
+        if kind:
+            rows = self._load_cards([hit.id for hit in ordered])
+            ordered = [hit for hit in ordered if (rows.get(hit.id) or {}).get("kind") == kind]
+            if not ordered:
+                return self._remember_miss(miss_key, {"query": query, "results": [], "suggestions": self._suggest(query), "versions": self.versions, "hint": f"Совпадений с kind='{kind}' не найдено. Попробуйте без фильтра kind."})
+        results = self._group(ordered[: max(limit * 3, 12)])
+        # Programmatic hygiene: junk data cards (<...>, ;artifacts) never appear in top results.
+        results = [r for r in results if not _is_junk_name(r.get("name"))]
+        payload = {
+            "query": query,
+            "results": results[:limit],
+            "versions": self.versions,
+            "truncated": truncated_limit,
+        }
+        # Data-driven hint for overloaded method names in prose queries: the
+        # agent usually needs an owner type, not ten unrelated `Записать` cards.
+        owners_by_method: dict[str, set[str]] = {}
+        for group in payload["results"]:
+            if group.get("kind") != "method" or not group.get("name"):
+                continue
+            owner = str(group.get("type_name") or group.get("owner") or "").strip()
+            if owner:
+                owners_by_method.setdefault(group["name"], set()).add(owner)
+        overloaded = [
+            {"name": method, "owners": sorted(owners)[:8]}
+            for method, owners in sorted(owners_by_method.items())
+            if len(owners) >= 3
+        ]
+        if overloaded and " " in query:
+            payload["overloaded"] = overloaded[:3]
+            names = ", ".join(item["name"] for item in overloaded[:3])
+            first = overloaded[0]
+            sample = f"{first['owners'][0]}.{first['name']}"
+            payload["hint"] = (
+                f"Методы {names} определены у нескольких типов; уточните владельца в запросе, "
+                f"например '{sample}', или используйте object('Тип.Метод') для конкретного типа."
+            )
+        if method_intent and payload["results"] and not payload.get("hint"):
+            if not any(g.get("kind") == "method" for g in payload["results"][:3]):
                 payload["hint"] = (
-                    f"Методы {names} определены у нескольких типов; уточните владельца в запросе, "
-                    f"например '{sample}', или используйте object('Тип.Метод') для конкретного типа."
+                    "Для полного списка методов конкретного типа используйте object('Тип') → "
+                    "members.methods; search(..., kind='method') ограничивает выдачу методами."
                 )
-            if method_intent and payload["results"] and not payload.get("hint"):
-                if not any(g.get("kind") == "method" for g in payload["results"][:3]):
-                    payload["hint"] = (
-                        "Для полного списка методов конкретного типа используйте object('Тип') → "
-                        "members.methods; search(..., kind='method') ограничивает выдачу методами."
-                    )
-            if payload["results"]:
-                with self._lock:
-                    self._remember_positive(pos_key, payload)
-            return payload
+        if payload["results"]:
+            self._remember_positive(pos_key, payload)
+        return payload
 
     def search(
         self,
@@ -1051,8 +1058,7 @@ class Searcher:
             if not p:
                 continue
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     "SELECT name, search::score(1) AS score FROM card "
                     "WHERE keys_trigram @1@ $q ORDER BY score DESC LIMIT $k",
                     {"q": p, "k": max(limit, 12)},
@@ -1074,8 +1080,7 @@ class Searcher:
                 if len(piece) < 3:
                     continue
                 try:
-                    rows = execute(
-                        self.db,
+                    rows = self._execute(
                         "SELECT name, search::score(1) AS score FROM card "
                         "WHERE keys_trigram @1@ $q ORDER BY score DESC LIMIT $k",
                         {"q": piece, "k": 24},
@@ -1101,7 +1106,7 @@ class Searcher:
                 "SELECT name, search::score(1) AS score FROM card WHERE title_text @1@ $q ORDER BY score DESC LIMIT $k",
             ):
                 try:
-                    rows = execute(self.db, sql, {"q": p, "k": max(limit, 12)})
+                    rows = self._execute(sql, {"q": p, "k": max(limit, 12)})
                     if _add_rows(rows):
                         return names[:limit]
                 except Exception:
@@ -1114,8 +1119,7 @@ class Searcher:
             if prefix:
                 hi = prefix[:-1] + chr(ord(prefix[-1]) + 1)
                 try:
-                    rows = execute(
-                        self.db,
+                    rows = self._execute(
                         "SELECT name FROM card WHERE string::lowercase(name) >= $lo AND string::lowercase(name) < $hi LIMIT 120",
                         {"lo": prefix, "hi": hi},
                     )
@@ -1141,7 +1145,7 @@ class Searcher:
         # Final fallback for very broken root names: score a bounded type-name pool.
         if not names:
             try:
-                rows = execute(self.db, "SELECT name, kind FROM card WHERE kind IN ['type','global_function'] LIMIT 1200")
+                rows = self._execute("SELECT name, kind FROM card WHERE kind IN ['type','global_function'] LIMIT 1200")
                 pool = []
                 seen_c = set()
                 for row in (rows[0] if rows else []):
@@ -1175,46 +1179,63 @@ class Searcher:
                 "resolved": False,
                 "hint": "Например: object('ТаблицаЗначений.НайтиСтроки') или object('card:t028e6a54b9d0729b').",
             }
-        with self._lock:
-            cache_key = (name, str(version) if version else None)
+        cache_key = (name, str(version) if version else None)
+        with self._cache_lock:
             cached = self._object_cache.get(cache_key)
             if cached is not None:
                 return copy.deepcopy(cached)
-            rows = [
-                _display_member(row) if str(row.get("name") or "").startswith("<") else row
-                for row in self._find_object(name, version=version)
-            ]
-            if not rows:
-                hint = "Укажите точное имя, Type.Member, английское имя, card:... ID или canonical_id из результатов search()."
-                if len(name) <= 6:
-                    hint += " Короткие аббревиатуры (например 'ТЗ') не являются алиасами; используйте search() с полным именем."
-                result: dict[str, Any] = {
-                    "name": name,
-                    "found": False,
-                    "resolved": False,
-                    "suggestions": self._suggest(name),
-                    "hint": hint,
-                }
-                if "." in name:
-                    parent, member = name.rsplit(".", 1)
-                    parent_rows = self._find_object(parent, version=version)
-                    if parent_rows:
-                        result["parent_found"] = {
-                            "name": parent_rows[0].get("name"),
-                            "kind": parent_rows[0].get("kind"),
-                            "id": str(parent_rows[0].get("id")) if parent_rows[0].get("id") is not None else None,
-                        }
-                        try:
-                            rid = RecordID("card", parent_rows[0]["id"].split(":", 1)[1])
-                            mrows = execute(
-                                self.db,
-                                "SELECT ->?->card.{name, kind, syntax, id, type_name} AS items FROM ONLY $id",
-                                {"id": rid},
-                            )
-                            items = (mrows[0].get("items") if mrows and mrows[0] else None) or []
-                            ql = member.lower()
-                            candidates = []
-                            seen: set[str] = set()
+        rows = [
+            _display_member(row) if str(row.get("name") or "").startswith("<") else row
+            for row in self._find_object(name, version=version)
+        ]
+        if not rows:
+            hint = "Укажите точное имя, Type.Member, английское имя, card:... ID или canonical_id из результатов search()."
+            if len(name) <= 6:
+                hint += " Короткие аббревиатуры (например 'ТЗ') не являются алиасами; используйте search() с полным именем."
+            result: dict[str, Any] = {
+                "name": name,
+                "found": False,
+                "resolved": False,
+                "suggestions": self._suggest(name),
+                "hint": hint,
+            }
+            if "." in name:
+                parent, member = name.rsplit(".", 1)
+                parent_rows = self._find_object(parent, version=version)
+                if parent_rows:
+                    result["parent_found"] = {
+                        "name": parent_rows[0].get("name"),
+                        "kind": parent_rows[0].get("kind"),
+                        "id": str(parent_rows[0].get("id")) if parent_rows[0].get("id") is not None else None,
+                    }
+                    try:
+                        rid = RecordID("card", parent_rows[0]["id"].split(":", 1)[1])
+                        mrows = self._execute(
+                            "SELECT ->?->card.{name, kind, syntax, id, type_name} AS items FROM ONLY $id",
+                            {"id": rid},
+                        )
+                        items = (mrows[0].get("items") if mrows and mrows[0] else None) or []
+                        ql = member.lower()
+                        candidates = []
+                        seen: set[str] = set()
+                        for item in items:
+                            if not isinstance(item, dict):
+                                continue
+                            if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                continue
+                            item = _display_member(_plain(item))
+                            n = str(item.get("name") or "")
+                            nl = n.lower()
+                            if ql in nl or nl in ql:
+                                key = f"{item.get('kind')}:{nl}"
+                                if key in seen:
+                                    continue
+                                seen.add(key)
+                                candidates.append({"name": n, "kind": item.get("kind"), "syntax": item.get("syntax"), "id": str(item.get('id')) if item.get('id') is not None else None, "type_name": item.get('type_name')})
+                        if not candidates:
+                            import difflib
+                            names = []
+                            seen_n: set[str] = set()
                             for item in items:
                                 if not isinstance(item, dict):
                                     continue
@@ -1222,142 +1243,125 @@ class Searcher:
                                     continue
                                 item = _display_member(_plain(item))
                                 n = str(item.get("name") or "")
-                                nl = n.lower()
-                                if ql in nl or nl in ql:
-                                    key = f"{item.get('kind')}:{nl}"
-                                    if key in seen:
-                                        continue
-                                    seen.add(key)
-                                    candidates.append({"name": n, "kind": item.get("kind"), "syntax": item.get("syntax"), "id": str(item.get('id')) if item.get('id') is not None else None, "type_name": item.get('type_name')})
-                            if not candidates:
-                                import difflib
-                                names = []
-                                seen_n: set[str] = set()
-                                for item in items:
-                                    if not isinstance(item, dict):
-                                        continue
-                                    if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
-                                        continue
-                                    item = _display_member(_plain(item))
-                                    n = str(item.get("name") or "")
-                                    k = f"{item.get('kind')}:{n.lower()}"
-                                    if not n or k in seen_n:
-                                        continue
-                                    seen_n.add(k)
-                                    names.append(item)
-                                scored = [(difflib.SequenceMatcher(None, ql, str(it.get('name') or '').lower()).ratio(), it) for it in names]
-                                scored.sort(key=lambda x: -x[0])
-                                for score, item in scored[:5]:
-                                    if score < 0.2:
-                                        continue
-                                    candidates.append({"name": item.get("name"), "kind": item.get("kind"), "syntax": item.get("syntax"), "id": str(item.get('id')) if item.get('id') is not None else None, "type_name": item.get('type_name')})
-                            parent_kind = str(parent_rows[0].get("kind") or "")
-                            if candidates and parent_kind == "type":
-                                result["member_suggestions"] = candidates[:10]
-                                # Avoid misleading global suggestions when we already know the owner.
-                                result["suggestions"] = [c.get("name") for c in candidates[:10] if c.get("name")]
-                                result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (связанные члены; проверьте kind)."
-                            elif parent_kind != "type":
-                                result["hint"] = (
-                                    f"Объект '{parent_rows[0].get('name')}' найден как {parent_kind}, а не как тип; "
-                                    f"член '{member}' не найден. Используйте search() с полным именем 'Тип.Член'."
-                                )
-                        except Exception:
-                            pass
+                                k = f"{item.get('kind')}:{n.lower()}"
+                                if not n or k in seen_n:
+                                    continue
+                                seen_n.add(k)
+                                names.append(item)
+                            scored = [(difflib.SequenceMatcher(None, ql, str(it.get('name') or '').lower()).ratio(), it) for it in names]
+                            scored.sort(key=lambda x: -x[0])
+                            for score, item in scored[:5]:
+                                if score < 0.2:
+                                    continue
+                                candidates.append({"name": item.get("name"), "kind": item.get("kind"), "syntax": item.get("syntax"), "id": str(item.get('id')) if item.get('id') is not None else None, "type_name": item.get('type_name')})
+                        parent_kind = str(parent_rows[0].get("kind") or "")
+                        if candidates and parent_kind == "type":
+                            result["member_suggestions"] = candidates[:10]
+                            # Avoid misleading global suggestions when we already know the owner.
+                            result["suggestions"] = [c.get("name") for c in candidates[:10] if c.get("name")]
+                            result["hint"] = f"Тип '{parent_rows[0].get('name')}' найден, но член '{member}' не найден. Смотрите member_suggestions (связанные члены; проверьте kind)."
+                        elif parent_kind != "type":
+                            result["hint"] = (
+                                f"Объект '{parent_rows[0].get('name')}' найден как {parent_kind}, а не как тип; "
+                                f"член '{member}' не найден. Используйте search() с полным именем 'Тип.Член'."
+                            )
+                    except Exception:
+                        pass
+            with self._cache_lock:
                 if len(self._object_cache) >= 256:
                     self._object_cache.clear()
                 self._object_cache[cache_key] = copy.deepcopy(result)
-                return result
-            primary = rows[0]
-            # Prefer a state that actually contains requested version; report mismatch.
-            version_note = None
-            if version:
-                in_ver = [r for r in rows if self._in_version(r, version)]
-                if in_ver:
-                    primary = in_ver[0]
-                else:
-                    available = []
-                    for r in rows:
-                        available.extend(r.get("versions") or ([r.get("version")] if r.get("version") else []))
-                    version_note = {
-                        "requested": version,
-                        "available_versions": sorted(set(available), key=_version_key),
-                        "note": "Запрошенная версия отсутствует среди возвращённых состояний; показано ближайшее доступное состояние.",
-                    }
-            record = RecordID("card", primary["id"].split(":", 1)[1])
-            members = self._members(record, primary)
-            template_hint = None
-            if members and not any(members.values()):
-                prefix = f"{primary.get('name') or ''}.<"
-                try:
-                    counts = []
-                    for table in ("has_method", "has_property"):
-                        cr = execute(
-                            self.db,
-                            f"SELECT count() AS n FROM {table} "
-                            "WHERE in.name IS NOT NONE AND string::starts_with(in.name, $p) GROUP ALL",
-                            {"p": prefix},
-                        )
-                        counts.append(int((cr[0][0].get("n") if cr and cr[0] else 0) or 0))
-                    if sum(counts):
-                        template_hint = (
-                            f"У типа '{primary.get('name')}' члены описаны в параметризованных формах "
-                            "(например 'Тип.<Имя …>'); уточните конкретный тип или используйте object('Тип.Метод')."
-                        )
-                except Exception:
-                    template_hint = None
-            examples = self._examples(record)
-            see_also = self._see_also(record)
-            types = self._types(record)
-            owner = self._owner(primary)
-            versions = self._history(primary.get("canonical_id"))
-            obj = dict(primary)
-            if isinstance(obj.get('params'), list):
-                obj['params'] = _dedup_params(obj.get('params') or [])
-            payload = {
-                "found": True,
-                "resolved": True,
-                "object": obj,
-                "owner": owner,
-                "members": members,
-                "types": types,
-                "examples": examples,
-                "see_also": see_also,
-                "versions": versions,
-                "changed": len(versions) > 1,
-            }
-            if template_hint and not payload.get("hint"):
-                payload["hint"] = template_hint
-            if version_note:
-                payload["version_note"] = version_note
-            distinct: dict[str, dict[str, Any]] = {}
-            for row in rows:
-                key = str(row.get("canonical_id") or row.get("id"))
-                distinct.setdefault(key, {
-                    "id": row.get("id"),
-                    "name": row.get("name"),
-                    "kind": row.get("kind"),
-                    "type_name": row.get("type_name"),
-                })
-            payload["ambiguous"] = len(distinct) > 1
-            if payload["ambiguous"]:
-                payload["alternatives"] = list(distinct.values())[:20]
-            alias_key = name.lower().replace("ё", "е")
-            if alias_key in ALIASES:
-                payload["alias_used"] = alias_key
-                payload["alias_of"] = ALIASES[alias_key]
+            return result
+        primary = rows[0]
+        # Prefer a state that actually contains requested version; report mismatch.
+        version_note = None
+        if version:
+            in_ver = [r for r in rows if self._in_version(r, version)]
+            if in_ver:
+                primary = in_ver[0]
+            else:
+                available = []
+                for r in rows:
+                    available.extend(r.get("versions") or ([r.get("version")] if r.get("version") else []))
+                version_note = {
+                    "requested": version,
+                    "available_versions": sorted(set(available), key=_version_key),
+                    "note": "Запрошенная версия отсутствует среди возвращённых состояний; показано ближайшее доступное состояние.",
+                }
+        record = RecordID("card", primary["id"].split(":", 1)[1])
+        members = self._members(record, primary)
+        template_hint = None
+        if members and not any(members.values()):
+            prefix = f"{primary.get('name') or ''}.<"
+            try:
+                counts = []
+                for table in ("has_method", "has_property"):
+                    cr = self._execute(
+                        f"SELECT count() AS n FROM {table} "
+                        "WHERE in.name IS NOT NONE AND string::starts_with(in.name, $p) GROUP ALL",
+                        {"p": prefix},
+                    )
+                    counts.append(int((cr[0][0].get("n") if cr and cr[0] else 0) or 0))
+                if sum(counts):
+                    template_hint = (
+                        f"У типа '{primary.get('name')}' члены описаны в параметризованных формах "
+                        "(например 'Тип.<Имя …>'). Для обзора связей/членов используйте graph(mode='neighbors', name='Тип.<Имя …>') "
+                        "или вызовите object('Тип.Метод') для конкретного члена."
+                    )
+            except Exception:
+                template_hint = None
+        examples = self._examples(record)
+        see_also = self._see_also(record)
+        types = self._types(record)
+        owner = self._owner(primary)
+        versions = self._history(primary.get("canonical_id"))
+        obj = dict(primary)
+        if isinstance(obj.get('params'), list):
+            obj['params'] = _dedup_params(obj.get('params') or [])
+        payload = {
+            "found": True,
+            "resolved": True,
+            "object": obj,
+            "owner": owner,
+            "members": members,
+            "types": types,
+            "examples": examples,
+            "see_also": see_also,
+            "versions": versions,
+            "changed": len(versions) > 1,
+        }
+        if template_hint and not payload.get("hint"):
+            payload["hint"] = template_hint
+        if version_note:
+            payload["version_note"] = version_note
+        distinct: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = str(row.get("canonical_id") or row.get("id"))
+            distinct.setdefault(key, {
+                "id": row.get("id"),
+                "name": row.get("name"),
+                "kind": row.get("kind"),
+                "type_name": row.get("type_name"),
+            })
+        payload["ambiguous"] = len(distinct) > 1
+        if payload["ambiguous"]:
+            payload["alternatives"] = list(distinct.values())[:20]
+        alias_key = name.lower().replace("ё", "е")
+        if alias_key in ALIASES:
+            payload["alias_used"] = alias_key
+            payload["alias_of"] = ALIASES[alias_key]
+        with self._cache_lock:
             if len(self._object_cache) >= 256:
                 self._object_cache.clear()
             self._object_cache[cache_key] = copy.deepcopy(payload)
-            return payload
+        return payload
 
     def _find_object(self, name: str, *, version: str | None = None) -> list[dict[str, Any]]:
         # Accept record IDs (card:...) and canonical IDs (k...) returned by search/object results.
         if name.startswith("card:"):
             rid = name.split(":", 1)[1]
             if rid:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT {CARD_FIELDS} FROM ONLY $id",
                     {"id": RecordID("card", rid)},
                 )
@@ -1371,8 +1375,7 @@ class Searcher:
         # Accept bare record-id suffix copied from card:... (e.g. t028e6a54b9d0729b).
         if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{2,}", name) and "." not in name and " " not in name:
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT {CARD_FIELDS} FROM ONLY $id",
                     {"id": RecordID("card", name)},
                 )
@@ -1386,8 +1389,7 @@ class Searcher:
             # fall through to normal name lookup/suggestions
 
         if re.fullmatch(r"k[0-9a-f]{16}", name):
-            rows = execute(
-                self.db,
+            rows = self._execute(
                 f"SELECT {CARD_FIELDS} FROM card WHERE canonical_id = $cid "
                 f"{'AND $version IN versions' if version else ''} "
                 f"ORDER BY version DESC LIMIT 40",
@@ -1401,8 +1403,7 @@ class Searcher:
         alias = ALIASES.get(name.lower().replace('ё', 'е'))
         lookup_name = alias or name
 
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT {CARD_FIELDS} FROM card WHERE name = $q OR $ql IN keys "
             f"OR string::lowercase(name) = $ql "
             f"{'AND $version IN versions' if version else ''} "
@@ -1414,8 +1415,7 @@ class Searcher:
             parent, member = lookup_name.rsplit(".", 1)
             # Alias can target owner type too (e.g. КолонкиТаблицыЗначений.Добавить).
             parent_alias = ALIASES.get(parent.lower().replace('ё','е'), parent)
-            rows = execute(
-                self.db,
+            rows = self._execute(
                 f"SELECT {CARD_FIELDS} FROM card WHERE name = $member "
                 f"AND (type_name = $parent OR type_english = $parent OR type_name = $parent_alias) "
                 f"{'AND $version IN versions' if version else ''} LIMIT 40",
@@ -1426,8 +1426,7 @@ class Searcher:
                 # Parameterized types store members as '<Имя' cards with the real
                 # name in `syntax` (e.g. 'Прочитать()'). Resolve them by that
                 # signature instead of returning a misleading miss.
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT {CARD_FIELDS} FROM card WHERE syntax IS NOT NONE "
                     f"AND string::starts_with(syntax, $call) "
                     f"AND type_name IS NOT NONE "
@@ -1480,8 +1479,7 @@ class Searcher:
             ("has_ctor", "constructors"),
         ):
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT ->{table}->card.{{id, name, syntax, kind, is_readonly, type_name}} AS items "
                     f"FROM ONLY $id",
                     {"id": record},
@@ -1525,8 +1523,7 @@ class Searcher:
             ("iter_element", "element"),
         ):
             try:
-                rows = execute(
-                    self.db,
+                rows = self._execute(
                     f"SELECT out.{{id, name, kind}} AS target, position, param, optional, "
                     f"declared, nullable FROM {table} WHERE in = $id ORDER BY position",
                     {"id": record},
@@ -1544,8 +1541,7 @@ class Searcher:
         if not parent_id:
             return None
         try:
-            rows = execute(
-                self.db,
+            rows = self._execute(
                 "SELECT id, name, kind, type_name, english_name, syntax, min_version, "
                 "versions, aka, description FROM ONLY $id",
                 {"id": RecordID("card", str(parent_id).split(":", 1)[1])},
@@ -1561,8 +1557,7 @@ class Searcher:
 
     def _examples(self, record: RecordID) -> list[dict[str, Any]]:
         try:
-            rows = execute(
-                self.db,
+            rows = self._execute(
                 "SELECT <-example_of<-card.{id, name, code, description} AS items FROM ONLY $id",
                 {"id": record},
             )
@@ -1585,8 +1580,7 @@ class Searcher:
 
     def _see_also(self, record: RecordID) -> list[dict[str, Any]]:
         try:
-            rows = execute(
-                self.db,
+            rows = self._execute(
                 "SELECT ->see_also->card.{id, name, kind, version} AS items FROM ONLY $id",
                 {"id": record},
             )
@@ -1599,8 +1593,7 @@ class Searcher:
     def _history(self, canonical_id: str | None) -> list[dict[str, Any]]:
         if not canonical_id:
             return []
-        rows = execute(
-            self.db,
+        rows = self._execute(
             f"SELECT {CARD_FIELDS} FROM card WHERE canonical_id = $cid ORDER BY version",
             {"cid": canonical_id},
         )
@@ -1624,243 +1617,44 @@ class Searcher:
 
     # -- graph -----------------------------------------------------------
     def neighbors(self, name: str, *, direction: str = "both", relation: str | None = None, limit: int = 50) -> dict[str, Any]:
-        with self._lock:
-            rows = self._find_object(name)
-            if not rows:
-                miss = {
-                    "name": name,
-                    "found": False,
-                    "suggestions": self._suggest(name),
-                    "hint": "Укажите точное имя объекта или Type.Member из результатов search(); также принимаются record/canonical ID.",
-                }
-                if "." in name:
-                    parent, member = name.rsplit(".", 1)
-                    pr = self._find_object(parent)
-                    if pr:
-                        miss["parent_found"] = {
-                            "name": pr[0].get("name"),
-                            "kind": pr[0].get("kind"),
-                            "id": str(pr[0].get("id")) if pr[0].get("id") is not None else None,
-                        }
-                        try:
-                            rid = RecordID("card", pr[0]["id"].split(":", 1)[1])
-                            mrows = execute(
-                                self.db,
-                                "SELECT ->?->card.{name, kind, syntax, id} AS items FROM ONLY $id",
-                                {"id": rid},
-                            )
-                            items = (mrows[0].get("items") if mrows and mrows[0] else None) or []
-                            ql = member.lower()
-                            cands = []
-                            seen: set[str] = set()
-                            for item in items:
-                                if not isinstance(item, dict):
-                                    continue
-                                if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
-                                    continue
-                                item = _display_member(_plain(item))
-                                n = str(item.get("name") or "")
-                                nl = n.lower()
-                                if ql in nl or nl in ql:
-                                    k = f"{item.get('kind')}:{nl}"
-                                    if k in seen:
-                                        continue
-                                    seen.add(k)
-                                    cands.append(
-                                        {
-                                            "name": n,
-                                            "kind": item.get("kind"),
-                                            "syntax": item.get("syntax"),
-                                            "id": str(item.get("id")) if item.get("id") is not None else None,
-                                        }
-                                    )
-                            if not cands:
-                                import difflib
-                                names = []
-                                seen_n: set[str] = set()
-                                for item in items:
-                                    if not isinstance(item, dict):
-                                        continue
-                                    if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
-                                        continue
-                                    item = _display_member(_plain(item))
-                                    n = str(item.get("name") or "")
-                                    k = f"{item.get('kind')}:{n.lower()}"
-                                    if not n or k in seen_n:
-                                        continue
-                                    seen_n.add(k)
-                                    names.append(item)
-                                scored = [(difflib.SequenceMatcher(None, ql, str(it.get('name') or '').lower()).ratio(), it) for it in names]
-                                scored.sort(key=lambda x: -x[0])
-                                for score, item in scored[:5]:
-                                    if score < 0.2:
-                                        continue
-                                    cands.append({
-                                        "name": item.get("name"),
-                                        "kind": item.get("kind"),
-                                        "syntax": item.get("syntax"),
-                                        "id": str(item.get("id")) if item.get("id") is not None else None,
-                                    })
-                            if cands:
-                                miss["member_suggestions"] = cands[:10]
-                                miss["suggestions"] = [c.get('name') for c in cands[:10] if c.get('name')]
-                                miss["hint"] = (
-                                    f"Тип '{pr[0].get('name')}' найден, но член '{member}' не найден. "
-                                    "Смотрите member_suggestions (связанные члены; проверьте kind)."
-                                )
-                        except Exception:
-                            pass
-                return miss
-            record = RecordID("card", rows[0]["id"].split(":", 1)[1])
-            edges: list[dict[str, Any]] = []
-            seen_edges: set[str] = set()
-            if relation and relation not in EDGE_LABELS:
-                return {
-                    "found": True,
-                    "object": rows[0],
-                    "edges": [],
-                    "error": f"Неизвестная связь '{relation}'",
-                    "available_relations": RELATION_TABLES,
-                    "hint": "Укажите relation из available_relations или уберите фильтр relation.",
-                }
-            tables = [relation] if relation in EDGE_LABELS else RELATION_TABLES
-            for table in tables:
-                for arrow, label in (("->", "out"), ("<-", "in")):
-                    if direction != "both" and direction != label:
-                        continue
-                    try:
-                        sql = (
-                            f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version, canonical_id, syntax, type_name}} AS nodes "
-                            f"FROM ONLY $id"
-                        )
-                        result = execute(self.db, sql, {"id": record})
-                        nodes = (result[0].get("nodes") if result and result[0] else None) or []
-                        for node in nodes:
-                            if isinstance(node, dict) and node.get("name"):
-                                plain = _display_member(_plain(node))
-                                plain.pop("syntax", None)
-                                plain.pop("type_name", None)
-                                # Version states of one card share a canonical_id:
-                                # collapse them so the agent sees one relation.
-                                endpoint = plain.get("canonical_id") or plain.get("id")
-                                ek = f"{table}|{label}|{endpoint}"
-                                if ek in seen_edges:
-                                    continue
-                                seen_edges.add(ek)
-                                edges.append(
-                                    {
-                                        "relation": table,
-                                        "label": EDGE_LABELS.get(table, ("", ""))[0 if arrow == "<-" else 1],
-                                        "direction": "in" if arrow == "<-" else "out",
-                                        "object": plain,
-                                    }
-                                )
-                    except Exception as exc:
-                        log.debug("neighbors %s%s: %s", arrow, table, exc)
-            return {"found": True, "object": rows[0], "edges": edges[:limit], "total_edges": len(edges), "truncated": len(edges) > limit}
+        # Memoized (DoD: neighbors cache with freshness control). Freshness is
+        # guaranteed structurally: the served database is immutable between builds
+        # (build recreates the whole store and one process serves one build), so a
+        # cached answer can never go stale during the process lifetime. The cache
+        # is bounded and cleared wholesale on overflow.
+        cache_key = (str(name or ""), direction, str(relation or ""), int(limit))
+        with self._cache_lock:
+            cached = self._neighbors_cache.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        result = self._neighbors_impl(name, direction=direction, relation=relation, limit=limit)
+        with self._cache_lock:
+            if len(self._neighbors_cache) >= 256:
+                self._neighbors_cache.clear()
+            self._neighbors_cache[cache_key] = copy.deepcopy(result)
+        return result
 
-    def similar(self, name: str, *, limit: int = 10) -> dict[str, Any]:
-        with self._lock:
-            rows = self._find_object(name)
-            if not rows:
-                return {
-                    "name": name,
-                    "found": False,
-                    "suggestions": self._suggest(name),
-                    "hint": "Укажите точное имя объекта или Type.Member из результатов search(); также принимаются record/canonical ID.",
-                }
-            card = rows[0]
-            full = execute(
-                self.db, "SELECT embedding FROM ONLY $id",
-                {"id": RecordID("card", card["id"].split(":", 1)[1])},
-            )
-            vector = full[0].get("embedding") if full and full[0] else None
-            if not vector:
-                return {"found": True, "object": card, "similar": []}
-            dense_rows = self._dense_rows("embedding", vector, limit=limit + 24)
-            dense_hits: list[Hit] = []
-            seen: set[str] = set()
-            self_id = str(card.get("id") or "")
-            self_canonical = str(card.get("canonical_id") or "")
-            for row in dense_rows:
-                rid = str(row.get("id"))
-                if rid == self_id or rid in seen:
-                    continue
-                seen.add(rid)
-                distance = row.get("distance")
-                if distance is None:
-                    continue
-                score = 1.0 / (1.0 + float(distance))
-                dense_hits.append(Hit(rid, score=score, sources={"dense_distance": float(distance), "dense_similarity": score}))
-                if len(dense_hits) >= limit * 3:
-                    break
-            grouped = self._group(dense_hits)
-            filtered = []
-            for g in grouped:
-                if self_canonical and g.get('canonical_id') == self_canonical:
-                    continue
-                src = g.get("sources") or {}
-                if "dense_similarity" in src:
-                    g["similarity"] = round(float(src["dense_similarity"]), 6)
-                filtered.append(g)
-                if len(filtered) >= limit:
-                    break
-            return {"found": True, "object": card, "similar": filtered}
-
-    def path(self, source: str, target: str, *, max_depth: int = 4) -> dict[str, Any]:
-        with self._lock:
-            start_rows = self._find_object(source)
-            end_rows = self._find_object(target)
-
-            def _resolution(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-                if not rows:
-                    return None
-                name = str(rows[0].get("name") or "")
-                return {"query": query, "name": name, "exact": name.lower() == query.lower()}
-
-            resolution = {
-                "source": _resolution(source, start_rows),
-                "target": _resolution(target, end_rows),
+    def _neighbors_impl(self, name: str, *, direction: str = "both", relation: str | None = None, limit: int = 50) -> dict[str, Any]:
+        rows = self._find_object(name)
+        if not rows:
+            miss = {
+                "name": name,
+                "found": False,
+                "suggestions": self._suggest(name),
+                "hint": "Укажите точное имя объекта или Type.Member из результатов search(); также принимаются record/canonical ID.",
             }
-            auto_resolved = [
-                role for role in ("source", "target")
-                if resolution[role] and not resolution[role]["exact"]
-            ]
-            if not start_rows or not end_rows:
-                miss: dict[str, Any] = {
-                    "found": False,
-                    "resolved": resolution,
-                    "auto_resolved": auto_resolved,
-                    "suggestions": {
-                        "source": [] if start_rows else self._suggest(source),
-                        "target": [] if end_rows else self._suggest(target),
-                    },
-                    "hint": "Укажите точные имена/ID объектов из результатов search(); также принимаются card:/canonical ID.",
-                }
-                if start_rows:
-                    miss["source"] = {k: start_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if start_rows[0].get(k) is not None}
-                if end_rows:
-                    miss["target"] = {k: end_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if end_rows[0].get(k) is not None}
-                if auto_resolved:
-                    detail = "; ".join(f"{role}: '{resolution[role]['query']}' → '{resolution[role]['name']}'" for role in auto_resolved)
-                    miss["hint"] += f" Обратите внимание на неявную резолюцию: {detail}."
-                # Add member suggestions for Type.Member misses (same UX as object()).
-                for role, rname, rows in (("source", source, start_rows), ("target", target, end_rows)):
-                    if rows or "." not in rname:
-                        continue
-                    parent, member = rname.rsplit(".", 1)
-                    pr = self._find_object(parent)
-                    if not pr:
-                        continue
-                    miss.setdefault("parent_found", {})[role] = {
+            if "." in name:
+                parent, member = name.rsplit(".", 1)
+                pr = self._find_object(parent)
+                if pr:
+                    miss["parent_found"] = {
                         "name": pr[0].get("name"),
                         "kind": pr[0].get("kind"),
                         "id": str(pr[0].get("id")) if pr[0].get("id") is not None else None,
                     }
                     try:
                         rid = RecordID("card", pr[0]["id"].split(":", 1)[1])
-                        mrows = execute(
-                            self.db,
+                        mrows = self._execute(
                             "SELECT ->?->card.{name, kind, syntax, id} AS items FROM ONLY $id",
                             {"id": rid},
                         )
@@ -1871,6 +1665,9 @@ class Searcher:
                         for item in items:
                             if not isinstance(item, dict):
                                 continue
+                            if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                continue
+                            item = _display_member(_plain(item))
                             n = str(item.get("name") or "")
                             nl = n.lower()
                             if ql in nl or nl in ql:
@@ -1914,27 +1711,236 @@ class Searcher:
                                     "id": str(item.get("id")) if item.get("id") is not None else None,
                                 })
                         if cands:
-                            miss.setdefault("member_suggestions", {})[role] = cands[:10]
-                            # keep root suggestions but add explicit member suggestions
-                            miss.setdefault('member_suggestions_names', {})[role] = [c.get('name') for c in cands[:10] if c.get('name')]
+                            miss["member_suggestions"] = cands[:10]
+                            miss["suggestions"] = [c.get('name') for c in cands[:10] if c.get('name')]
                             miss["hint"] = (
                                 f"Тип '{pr[0].get('name')}' найден, но член '{member}' не найден. "
                                 "Смотрите member_suggestions (связанные члены; проверьте kind)."
                             )
                     except Exception:
                         pass
-                return miss
-            start, goal = start_rows[0]["id"], end_rows[0]["id"]
+            return miss
+        record = RecordID("card", rows[0]["id"].split(":", 1)[1])
+        edges: list[dict[str, Any]] = []
+        seen_edges: set[str] = set()
+        if relation and relation not in EDGE_LABELS:
+            return {
+                "found": True,
+                "object": rows[0],
+                "edges": [],
+                "error": f"Неизвестная связь '{relation}'",
+                "available_relations": RELATION_TABLES,
+                "hint": "Укажите relation из available_relations или уберите фильтр relation.",
+            }
+        tables = [relation] if relation in EDGE_LABELS else RELATION_TABLES
+        for table in tables:
+            for arrow, label in (("->", "out"), ("<-", "in")):
+                if direction != "both" and direction != label:
+                    continue
+                try:
+                    sql = (
+                        f"SELECT {arrow}{table}{arrow}card.{{id, name, kind, version, canonical_id, syntax, type_name}} AS nodes "
+                        f"FROM ONLY $id"
+                    )
+                    result = self._execute(sql, {"id": record})
+                    nodes = (result[0].get("nodes") if result and result[0] else None) or []
+                    for node in nodes:
+                        if isinstance(node, dict) and node.get("name"):
+                            plain = _display_member(_plain(node))
+                            plain.pop("syntax", None)
+                            plain.pop("type_name", None)
+                            # Version states of one card share a canonical_id:
+                            # collapse them so the agent sees one relation.
+                            endpoint = plain.get("canonical_id") or plain.get("id")
+                            ek = f"{table}|{label}|{endpoint}"
+                            if ek in seen_edges:
+                                continue
+                            seen_edges.add(ek)
+                            edges.append(
+                                {
+                                    "relation": table,
+                                    "label": EDGE_LABELS.get(table, ("", ""))[0 if arrow == "<-" else 1],
+                                    "direction": "in" if arrow == "<-" else "out",
+                                    "object": plain,
+                                }
+                            )
+                except Exception as exc:
+                    log.debug("neighbors %s%s: %s", arrow, table, exc)
+        return {"found": True, "object": rows[0], "edges": edges[:limit], "total_edges": len(edges), "truncated": len(edges) > limit}
 
-            def _compact_node(row):
-                row = _display_member(row)
-                return {k: row.get(k) for k in ("id","name","kind","type_name","english_name","canonical_id","versions") if row.get(k) is not None}
+    def similar(self, name: str, *, limit: int = 10) -> dict[str, Any]:
+        rows = self._find_object(name)
+        if not rows:
+            return {
+                "name": name,
+                "found": False,
+                "suggestions": self._suggest(name),
+                "hint": "Укажите точное имя объекта или Type.Member из результатов search(); также принимаются record/canonical ID.",
+            }
+        card = rows[0]
+        full = execute(
+            self.db, "SELECT embedding FROM ONLY $id",
+            {"id": RecordID("card", card["id"].split(":", 1)[1])},
+        )
+        vector = full[0].get("embedding") if full and full[0] else None
+        if not vector:
+            return {"found": True, "object": card, "similar": []}
+        dense_rows = self._dense_rows("embedding", vector, limit=limit + 24)
+        dense_hits: list[Hit] = []
+        seen: set[str] = set()
+        self_id = str(card.get("id") or "")
+        self_canonical = str(card.get("canonical_id") or "")
+        for row in dense_rows:
+            rid = str(row.get("id"))
+            if rid == self_id or rid in seen:
+                continue
+            seen.add(rid)
+            distance = row.get("distance")
+            if distance is None:
+                continue
+            score = 1.0 / (1.0 + float(distance))
+            dense_hits.append(Hit(rid, score=score, sources={"dense_distance": float(distance), "dense_similarity": score}))
+            if len(dense_hits) >= limit * 3:
+                break
+        grouped = self._group(dense_hits)
+        filtered = []
+        for g in grouped:
+            if self_canonical and g.get('canonical_id') == self_canonical:
+                continue
+            src = g.get("sources") or {}
+            if "dense_similarity" in src:
+                g["similarity"] = round(float(src["dense_similarity"]), 6)
+            filtered.append(g)
+            if len(filtered) >= limit:
+                break
+        return {"found": True, "object": card, "similar": filtered}
 
-            if start == goal:
-                return {
-                    "found": True, "path": [_compact_node(start_rows[0])], "edges": [], "length": 0,
-                    "resolved": resolution, "auto_resolved": auto_resolved,
+    def path(self, source: str, target: str, *, max_depth: int = 4) -> dict[str, Any]:
+        start_rows = self._find_object(source)
+        end_rows = self._find_object(target)
+
+        def _resolution(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+            if not rows:
+                return None
+            name = str(rows[0].get("name") or "")
+            return {"query": query, "name": name, "exact": name.lower() == query.lower()}
+
+        resolution = {
+            "source": _resolution(source, start_rows),
+            "target": _resolution(target, end_rows),
+        }
+        auto_resolved = [
+            role for role in ("source", "target")
+            if resolution[role] and not resolution[role]["exact"]
+        ]
+        if not start_rows or not end_rows:
+            miss: dict[str, Any] = {
+                "found": False,
+                "resolved": resolution,
+                "auto_resolved": auto_resolved,
+                "suggestions": {
+                    "source": [] if start_rows else self._suggest(source),
+                    "target": [] if end_rows else self._suggest(target),
+                },
+                "hint": "Укажите точные имена/ID объектов из результатов search(); также принимаются card:/canonical ID.",
+            }
+            if start_rows:
+                miss["source"] = {k: start_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if start_rows[0].get(k) is not None}
+            if end_rows:
+                miss["target"] = {k: end_rows[0].get(k) for k in ('id','name','kind','type_name','canonical_id','versions') if end_rows[0].get(k) is not None}
+            if auto_resolved:
+                detail = "; ".join(f"{role}: '{resolution[role]['query']}' → '{resolution[role]['name']}'" for role in auto_resolved)
+                miss["hint"] += f" Обратите внимание на неявную резолюцию: {detail}."
+            # Add member suggestions for Type.Member misses (same UX as object()).
+            for role, rname, rows in (("source", source, start_rows), ("target", target, end_rows)):
+                if rows or "." not in rname:
+                    continue
+                parent, member = rname.rsplit(".", 1)
+                pr = self._find_object(parent)
+                if not pr:
+                    continue
+                miss.setdefault("parent_found", {})[role] = {
+                    "name": pr[0].get("name"),
+                    "kind": pr[0].get("kind"),
+                    "id": str(pr[0].get("id")) if pr[0].get("id") is not None else None,
                 }
+                try:
+                    rid = RecordID("card", pr[0]["id"].split(":", 1)[1])
+                    mrows = self._execute(
+                        "SELECT ->?->card.{name, kind, syntax, id} AS items FROM ONLY $id",
+                        {"id": rid},
+                    )
+                    items = (mrows[0].get("items") if mrows and mrows[0] else None) or []
+                    ql = member.lower()
+                    cands = []
+                    seen: set[str] = set()
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        n = str(item.get("name") or "")
+                        nl = n.lower()
+                        if ql in nl or nl in ql:
+                            k = f"{item.get('kind')}:{nl}"
+                            if k in seen:
+                                continue
+                            seen.add(k)
+                            cands.append(
+                                {
+                                    "name": n,
+                                    "kind": item.get("kind"),
+                                    "syntax": item.get("syntax"),
+                                    "id": str(item.get("id")) if item.get("id") is not None else None,
+                                }
+                            )
+                    if not cands:
+                        import difflib
+                        names = []
+                        seen_n: set[str] = set()
+                        for item in items:
+                            if not isinstance(item, dict):
+                                continue
+                            if str(item.get("kind") or "") not in {"method", "property", "constructor"}:
+                                continue
+                            item = _display_member(_plain(item))
+                            n = str(item.get("name") or "")
+                            k = f"{item.get('kind')}:{n.lower()}"
+                            if not n or k in seen_n:
+                                continue
+                            seen_n.add(k)
+                            names.append(item)
+                        scored = [(difflib.SequenceMatcher(None, ql, str(it.get('name') or '').lower()).ratio(), it) for it in names]
+                        scored.sort(key=lambda x: -x[0])
+                        for score, item in scored[:5]:
+                            if score < 0.2:
+                                continue
+                            cands.append({
+                                "name": item.get("name"),
+                                "kind": item.get("kind"),
+                                "syntax": item.get("syntax"),
+                                "id": str(item.get("id")) if item.get("id") is not None else None,
+                            })
+                    if cands:
+                        miss.setdefault("member_suggestions", {})[role] = cands[:10]
+                        # keep root suggestions but add explicit member suggestions
+                        miss.setdefault('member_suggestions_names', {})[role] = [c.get('name') for c in cands[:10] if c.get('name')]
+                        miss["hint"] = (
+                            f"Тип '{pr[0].get('name')}' найден, но член '{member}' не найден. "
+                            "Смотрите member_suggestions (связанные члены; проверьте kind)."
+                        )
+                except Exception:
+                    pass
+            return miss
+        start, goal = start_rows[0]["id"], end_rows[0]["id"]
+
+        def _compact_node(row):
+            row = _display_member(row)
+            return {k: row.get(k) for k in ("id","name","kind","type_name","english_name","canonical_id","versions") if row.get(k) is not None}
+
+        if start == goal:
+            return {
+                "found": True, "path": [_compact_node(start_rows[0])], "edges": [], "length": 0,
+                "resolved": resolution, "auto_resolved": auto_resolved,
+            }
         frontier = [(start, [start_rows[0]], [])]  # (node, trail, edge_trail)
         seen = {start}
         for _ in range(max_depth):
@@ -2011,193 +2017,193 @@ class Searcher:
                 uniq.append(t)
             return uniq
 
-        with self._lock:
-            cache_key = (str(query or ""), int(limit), str(relation or ""))
+        cache_key = (str(query or ""), int(limit), str(relation or ""))
+        with self._cache_lock:
             cached = self._edges_cache.get(cache_key)
-            if cached is not None:
-                return copy.deepcopy(cached)
-            tables = [relation] if relation in EDGE_LABELS else RELATION_TABLES
-            found: list[dict[str, Any]] = []
-            scanned: list[str] = []
-            errors: list[str] = []
-            probes = []
-            q = (query or '').strip()
-            if q:
-                probes.append(q)
-            toks = _tokens(q)
-            # Morphological stems for Russian inflections: "таблицу значений" must
-            # match endpoint names like "ТаблицаЗначений" and "возвращает" edge texts.
-            def _stem(tok: str) -> str:
-                t = tok.lower().replace('ё', 'е')
-                if t.startswith('таблиц'):
-                    return 'таблиц'
-                if t.startswith('значен'):
-                    return 'значен'
-                if t.startswith('возвращ'):
-                    return 'возвращ'
-                if t.startswith('рекорд') or t.startswith('запис'):
-                    return t[:5]
-                return t
-            # "таблицу значений" is stored as the compound card name "ТаблицаЗначений".
-            if 'таблиц' in {_stem(t) for t in toks} and 'значен' in {_stem(t) for t in toks}:
-                probes.append("ТаблицаЗначений")
-            # Try focused probes: nouns/names first, then shorter phrase.
-            if toks:
-                focused = " ".join(toks[:6])
-                if focused and focused.lower() != q.lower():
-                    probes.append(focused)
-                # add individual meaningful tokens (longest first) to catch sparse matches
-                for t in sorted(toks, key=lambda x: (-len(x), x))[:4]:
-                    if t not in probes:
-                        probes.append(t)
-            # de-dup probes
-            seenp: set[str] = set()
-            probes2: list[str] = []
-            for p in probes:
-                k = p.lower().strip()
-                if not k or k in seenp:
-                    continue
-                seenp.add(k)
-                probes2.append(p)
-            probes = probes2[:6]
+        if cached is not None:
+            return copy.deepcopy(cached)
+        tables = [relation] if relation in EDGE_LABELS else RELATION_TABLES
+        found: list[dict[str, Any]] = []
+        scanned: list[str] = []
+        errors: list[str] = []
+        probes = []
+        q = (query or '').strip()
+        if q:
+            probes.append(q)
+        toks = _tokens(q)
+        # Morphological stems for Russian inflections: "таблицу значений" must
+        # match endpoint names like "ТаблицаЗначений" and "возвращает" edge texts.
+        def _stem(tok: str) -> str:
+            t = tok.lower().replace('ё', 'е')
+            if t.startswith('таблиц'):
+                return 'таблиц'
+            if t.startswith('значен'):
+                return 'значен'
+            if t.startswith('возвращ'):
+                return 'возвращ'
+            if t.startswith('рекорд') or t.startswith('запис'):
+                return t[:5]
+            return t
+        # "таблицу значений" is stored as the compound card name "ТаблицаЗначений".
+        if 'таблиц' in {_stem(t) for t in toks} and 'значен' in {_stem(t) for t in toks}:
+            probes.append("ТаблицаЗначений")
+        # Try focused probes: nouns/names first, then shorter phrase.
+        if toks:
+            focused = " ".join(toks[:6])
+            if focused and focused.lower() != q.lower():
+                probes.append(focused)
+            # add individual meaningful tokens (longest first) to catch sparse matches
+            for t in sorted(toks, key=lambda x: (-len(x), x))[:4]:
+                if t not in probes:
+                    probes.append(t)
+        # de-dup probes
+        seenp: set[str] = set()
+        probes2: list[str] = []
+        for p in probes:
+            k = p.lower().strip()
+            if not k or k in seenp:
+                continue
+            seenp.add(k)
+            probes2.append(p)
+        probes = probes2[:6]
 
-            for table in tables:
-                scanned.append(table)
-                table_hits: list[dict[str, Any]] = []
-                for probe in probes:
-                    try:
-                        rows = execute(
-                            self.db,
-                            f"SELECT id, in, out, text, search::score(1) AS score FROM {table} "
-                            # SurrealDB cannot use the FULLTEXT index when LIMIT is a
-                            # bound parameter: LIMIT $k scanned the whole edge table
-                            # (24 s per probe here). The integer is normalized by the
-                            # tool layer, so an inline literal is both safe and fast.
-                            f"WHERE text @1@ $q ORDER BY score DESC LIMIT {max(int(limit), 20)}",
-                            {"q": probe},
-                        )
-                        for row in rows[0] if rows else []:
-                            plain = _plain(row)
-                            plain["relation"] = table
-                            plain["label"] = EDGE_LABELS.get(table, ("", ""))
-                            plain["_probe"] = probe
-                            # small boost if probe matched more tokens
-                            score = float(plain.get("score") or 0)
-                            txt = str(plain.get('text') or '').lower()
-                            overlap = sum(1 for t in toks if t in txt) if toks else 0
-                            if overlap:
-                                score = score * (1.0 + 0.15 * min(overlap, 4))
-                            # de-prioritize noisy version_of unless explicitly requested
-                            if table == 'version_of' and relation != 'version_of':
-                                score *= 0.2
-                            # Penalize obvious junk cards in endpoints/text
-                            if '<' in txt or '>' in txt:
-                                score *= 0.2
-                            plain['score'] = score
-                            plain['_overlap'] = overlap
-                            table_hits.append(plain)
-                    except Exception as exc:
-                        log.debug("edges %s: %s", table, exc)
-                        if table not in errors:
-                            errors.append(table)
-                        break
-                # keep best per edge id within table
-                best_by_id: dict[str, dict[str, Any]] = {}
-                for hit in table_hits:
-                    hid = str(hit.get('id') or '') or f"{hit.get('relation')}|{hit.get('in')}|{hit.get('out')}|{hit.get('text')}"
-                    prev = best_by_id.get(hid)
-                    if prev is None or float(hit.get('score') or 0) > float(prev.get('score') or 0):
-                        best_by_id[hid] = hit
-                found.extend(best_by_id.values())
-            found.sort(key=lambda item: -(item.get("score") or 0))
-            # Resolve endpoint IDs early so we can dedupe by canonical endpoints.
-            ids = []
-            for e in found:
-                for side in ('in', 'out'):
-                    v = e.get(side)
-                    if isinstance(v, str) and v.startswith('card:') and v not in ids:
-                        ids.append(v)
-            names: dict[str, dict[str, Any]] = {}
-            if ids:
-                rows = execute(self.db, "SELECT id, name, kind, type_name, canonical_id, syntax FROM $ids", {"ids": [RecordID('card', i.split(':',1)[1]) for i in ids]})
-                for row in rows[0] if rows else []:
-                    pr = _plain(row)
-                    names[pr['id']] = {k: pr.get(k) for k in ('id','name','kind','type_name','canonical_id','syntax') if pr.get(k)}
-
-            # Dedupe by relation + canonical endpoints (state duplicates) + normalized text.
-            uniq = []
-            seen = set()
-            for e in found:
-                in_id = e.get('in') if isinstance(e.get('in'), str) else ''
-                out_id = e.get('out') if isinstance(e.get('out'), str) else ''
-                in_c = (names.get(in_id, {}) or {}).get('canonical_id') or in_id
-                out_c = (names.get(out_id, {}) or {}).get('canonical_id') or out_id
-                k = (e.get('relation'), str(in_c), str(out_c), str(e.get('text') or '')[:120].lower())
-                if k in seen:
-                    continue
-                seen.add(k)
-                e.pop('_probe', None)
-                # target relevance: prefer edges where endpoint names match query tokens
-                in_name = str((names.get(in_id, {}) or {}).get('name') or '').lower()
-                out_name = str((names.get(out_id, {}) or {}).get('name') or '').lower()
-                endpoint_blob = f"{in_name} {out_name}"
-                strong = 0
-                for t in toks:
-                    st = _stem(t)
-                    if st == 'возвращ':
-                        continue  # present in almost every returns_type text; not discriminative
-                    if (st and st in endpoint_blob) or (t and t in endpoint_blob):
-                        strong += 1
-                e['_name_overlap'] = strong
-                # "таблицу значений" -> endpoint "ТаблицаЗначений": both stems in the entity name.
-                entity_relation = e.get('relation') in {
-                    'returns_type', 'param_type', 'property_type', 'iter_element', 'has_property',
-                }
-                if entity_relation and 'таблиц' in endpoint_blob and 'значен' in endpoint_blob:
-                    e['score'] = float(e.get('score') or 0) * 3.0
-                elif strong:
-                    e['score'] = float(e.get('score') or 0) * (1.0 + 0.3 * min(strong, 4))
-                uniq.append(e)
-            found = uniq
-            # Normalize score to 0..1 for agent-friendly thresholding.
-            max_score = max((float(e.get('score') or 0) for e in found), default=0.0) or 1.0
-            for e in found:
-                e['score_raw'] = round(float(e.get('score') or 0), 6)
-                e['score'] = round(float(e.get('score') or 0) / max_score, 6)
-            found.sort(key=lambda item: (-(item.get('score') or 0), -int(item.get('_name_overlap') or 0), str(item.get('relation') or ''), str(item.get('text') or '')[:60]))
-            found = found[:limit]
-            for e in found:
-                e.pop('_name_overlap', None)
-                e.pop('_overlap', None)
-                for side in ('in', 'out'):
-                    v = e.get(side)
-                    if isinstance(v, str) and v in names:
-                        compact = {k: names[v].get(k) for k in ('id','name','kind','type_name','syntax') if names[v].get(k)}
-                        compact = _display_member(compact)
-                        compact.pop('syntax', None)
-                        e[side] = compact
-            result: dict[str, Any] = {"query": query, "edges": found, "relations_scanned": scanned}
-            if relation and relation not in EDGE_LABELS:
-                result["warning"] = f"Неизвестная связь '{relation}', просмотрены все связи"
-                result["available_relations"] = RELATION_TABLES
-            if found and re.search(r"параметр|param", q, re.IGNORECASE):
-                prop_hits = sum(1 for e in found if e.get("relation") == "has_property")
-                if prop_hits >= max(2, len(found) // 2):
-                    result["hint"] = (
-                        "edges ищет по тексту связи, а не по составу параметров. Для параметров "
-                        "используйте relation='param_type' или object('Тип') → types.params."
+        for table in tables:
+            scanned.append(table)
+            table_hits: list[dict[str, Any]] = []
+            for probe in probes:
+                try:
+                    rows = self._execute(
+                        f"SELECT id, in, out, text, search::score(1) AS score FROM {table} "
+                        # SurrealDB cannot use the FULLTEXT index when LIMIT is a
+                        # bound parameter: LIMIT $k scanned the whole edge table
+                        # (24 s per probe here). The integer is normalized by the
+                        # tool layer, so an inline literal is both safe and fast.
+                        f"WHERE text @1@ $q ORDER BY score DESC LIMIT {max(int(limit), 20)}",
+                        {"q": probe},
                     )
-            if not found:
+                    for row in rows[0] if rows else []:
+                        plain = _plain(row)
+                        plain["relation"] = table
+                        plain["label"] = EDGE_LABELS.get(table, ("", ""))
+                        plain["_probe"] = probe
+                        # small boost if probe matched more tokens
+                        score = float(plain.get("score") or 0)
+                        txt = str(plain.get('text') or '').lower()
+                        overlap = sum(1 for t in toks if t in txt) if toks else 0
+                        if overlap:
+                            score = score * (1.0 + 0.15 * min(overlap, 4))
+                        # de-prioritize noisy version_of unless explicitly requested
+                        if table == 'version_of' and relation != 'version_of':
+                            score *= 0.2
+                        # Penalize obvious junk cards in endpoints/text
+                        if '<' in txt or '>' in txt:
+                            score *= 0.2
+                        plain['score'] = score
+                        plain['_overlap'] = overlap
+                        table_hits.append(plain)
+                except Exception as exc:
+                    log.debug("edges %s: %s", table, exc)
+                    if table not in errors:
+                        errors.append(table)
+                    break
+            # keep best per edge id within table
+            best_by_id: dict[str, dict[str, Any]] = {}
+            for hit in table_hits:
+                hid = str(hit.get('id') or '') or f"{hit.get('relation')}|{hit.get('in')}|{hit.get('out')}|{hit.get('text')}"
+                prev = best_by_id.get(hid)
+                if prev is None or float(hit.get('score') or 0) > float(prev.get('score') or 0):
+                    best_by_id[hid] = hit
+            found.extend(best_by_id.values())
+        found.sort(key=lambda item: -(item.get("score") or 0))
+        # Resolve endpoint IDs early so we can dedupe by canonical endpoints.
+        ids = []
+        for e in found:
+            for side in ('in', 'out'):
+                v = e.get(side)
+                if isinstance(v, str) and v.startswith('card:') and v not in ids:
+                    ids.append(v)
+        names: dict[str, dict[str, Any]] = {}
+        if ids:
+            rows = self._execute("SELECT id, name, kind, type_name, canonical_id, syntax FROM $ids", {"ids": [RecordID('card', i.split(':',1)[1]) for i in ids]})
+            for row in rows[0] if rows else []:
+                pr = _plain(row)
+                names[pr['id']] = {k: pr.get(k) for k in ('id','name','kind','type_name','canonical_id','syntax') if pr.get(k)}
+
+        # Dedupe by relation + canonical endpoints (state duplicates) + normalized text.
+        uniq = []
+        seen = set()
+        for e in found:
+            in_id = e.get('in') if isinstance(e.get('in'), str) else ''
+            out_id = e.get('out') if isinstance(e.get('out'), str) else ''
+            in_c = (names.get(in_id, {}) or {}).get('canonical_id') or in_id
+            out_c = (names.get(out_id, {}) or {}).get('canonical_id') or out_id
+            k = (e.get('relation'), str(in_c), str(out_c), str(e.get('text') or '')[:120].lower())
+            if k in seen:
+                continue
+            seen.add(k)
+            e.pop('_probe', None)
+            # target relevance: prefer edges where endpoint names match query tokens
+            in_name = str((names.get(in_id, {}) or {}).get('name') or '').lower()
+            out_name = str((names.get(out_id, {}) or {}).get('name') or '').lower()
+            endpoint_blob = f"{in_name} {out_name}"
+            strong = 0
+            for t in toks:
+                st = _stem(t)
+                if st == 'возвращ':
+                    continue  # present in almost every returns_type text; not discriminative
+                if (st and st in endpoint_blob) or (t and t in endpoint_blob):
+                    strong += 1
+            e['_name_overlap'] = strong
+            # "таблицу значений" -> endpoint "ТаблицаЗначений": both stems in the entity name.
+            entity_relation = e.get('relation') in {
+                'returns_type', 'param_type', 'property_type', 'iter_element', 'has_property',
+            }
+            if entity_relation and 'таблиц' in endpoint_blob and 'значен' in endpoint_blob:
+                e['score'] = float(e.get('score') or 0) * 3.0
+            elif strong:
+                e['score'] = float(e.get('score') or 0) * (1.0 + 0.3 * min(strong, 4))
+            uniq.append(e)
+        found = uniq
+        # Normalize score to 0..1 for agent-friendly thresholding.
+        max_score = max((float(e.get('score') or 0) for e in found), default=0.0) or 1.0
+        for e in found:
+            e['score_raw'] = round(float(e.get('score') or 0), 6)
+            e['score'] = round(float(e.get('score') or 0) / max_score, 6)
+        found.sort(key=lambda item: (-(item.get('score') or 0), -int(item.get('_name_overlap') or 0), str(item.get('relation') or ''), str(item.get('text') or '')[:60]))
+        found = found[:limit]
+        for e in found:
+            e.pop('_name_overlap', None)
+            e.pop('_overlap', None)
+            for side in ('in', 'out'):
+                v = e.get(side)
+                if isinstance(v, str) and v in names:
+                    compact = {k: names[v].get(k) for k in ('id','name','kind','type_name','syntax') if names[v].get(k)}
+                    compact = _display_member(compact)
+                    compact.pop('syntax', None)
+                    e[side] = compact
+        result: dict[str, Any] = {"query": query, "edges": found, "relations_scanned": scanned}
+        if relation and relation not in EDGE_LABELS:
+            result["warning"] = f"Неизвестная связь '{relation}', просмотрены все связи"
+            result["available_relations"] = RELATION_TABLES
+        if found and re.search(r"параметр|param", q, re.IGNORECASE):
+            prop_hits = sum(1 for e in found if e.get("relation") == "has_property")
+            if prop_hits >= max(2, len(found) // 2):
                 result["hint"] = (
-                    "Совпадений по тексту связей нет. Попробуйте короче фразу на русском/английском (например 'возвращает ТаблицаЗначений'), "
-                    "уберите relation filter или используйте graph(mode='neighbors', name='...') для конкретного объекта."
+                    "edges ищет по тексту связи, а не по составу параметров. Для параметров "
+                    "используйте relation='param_type' или object('Тип') → types.params."
                 )
-            if errors:
-                result["errors"] = errors
+        if not found:
+            result["hint"] = (
+                "Совпадений по тексту связей нет. Попробуйте короче фразу на русском/английском (например 'возвращает ТаблицаЗначений'), "
+                "уберите relation filter или используйте graph(mode='neighbors', name='...') для конкретного объекта."
+            )
+        if errors:
+            result["errors"] = errors
+        with self._cache_lock:
             if len(self._edges_cache) >= 128:
                 self._edges_cache.clear()
             self._edges_cache[cache_key] = copy.deepcopy(result)
-            return result
+        return result
 
     def sql(self, query: str, params: dict[str, Any] | None = None) -> Any:
         try:
@@ -2257,9 +2263,9 @@ class Searcher:
             cap_note = f"LIMIT {requested} уменьшен до 200: MCP sql возвращает не более 200 строк. Уточните WHERE или используйте агрегат."
             rewrite_note = (rewrite_note + " " if rewrite_note else "") + cap_note
             limit_capped = True
-        with self._lock:
+        with self._db_lock:
             try:
-                raw = execute(self.db, query, params)
+                raw = self._execute(query, params)
                 out = _plain(raw)
             except Exception as exc:
                 msg = str(exc)
