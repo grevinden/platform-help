@@ -173,6 +173,9 @@ def _vocab_tokenize(text: str) -> list[str]:
     for part in re.split(r"[^0-9A-Za-zА-Яа-яЁё]+", text or ""):
         if not part:
             continue
+        whole = part.lower().replace("ё", "е")
+        if len(whole) >= 3:
+            out.append(whole)
         for sub in re.sub(r"(?<!^)(?=[А-ЯЁ])", " ", part).lower().replace("ё", "е").split():
             if len(sub) >= 3:
                 out.append(sub)

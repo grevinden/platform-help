@@ -1142,3 +1142,32 @@ def test_find_object_keeps_newest_states_for_high_fanout_names():
     s._vocab_tokens = lambda: []  # type: ignore[method-assign]
     found = s._find_object("Получить")
     assert found and found[0]["version"] == "8.3.060.0"
+
+def test_vocab_tokenize_includes_whole_camel_token():
+    from platform_help.search import _vocab_tokenize
+    toks = set(_vocab_tokenize("ТаблицаЗначений"))
+    assert "таблицазначений" in toks  # the query-side token (no camel split)
+    assert {"таблица", "значений"} <= toks  # parts stay for spaced queries
+
+
+def test_camel_terms_rescue_query_with_unknown_tail_word(tmp_path, monkeypatch):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        calls: list[str] = []
+
+        def _fake_collect(query, *, version=None):
+            calls.append(query)
+            return {}, {}
+
+        monkeypatch.setattr(s, "_collect", _fake_collect)
+        # Real CamelCase names from the seed + one long unknown word: the gate
+        # must not turn this into a confident miss (whole tokens are in vocab).
+        res = s.search("ТаблицаЗначений Скопировать тральверолол7", limit=5)
+        assert calls, res
+        assert "осознанный промах" not in (res.get("hint") or "")
+    finally:
+        s.close()
+
