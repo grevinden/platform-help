@@ -14,6 +14,7 @@ from typing import Annotated, Any, NotRequired, TypedDict
 import pydantic_core
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import WithJsonSchema
 
 from . import __version__
 from .search import Searcher
@@ -233,10 +234,30 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
     @mcp.tool(structured_output=True, annotations=annotations)
     def search(
-        query: Any = None,
-        limit: Any = 8,
-        version: Any = None,
-        kind: Any = None,
+        query: Annotated[Any, WithJsonSchema({
+            "type": "string",
+            "description": (
+                "Запрос: имя объекта, путь 'Тип.Метод', фрагмент кода или проза. "
+                "Обязателен; пустой запрос вернёт структурированную ошибку."
+            ),
+        })] = None,
+        limit: Annotated[Any, WithJsonSchema({
+            "type": "integer", "minimum": 1, "maximum": 200, "default": 8,
+            "description": "Сколько объектов вернуть (1-200, по умолчанию 8).",
+        })] = 8,
+        version: Annotated[Any, WithJsonSchema({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": (
+                "Ограничить одной версией платформы (например 8.3.27.2490); "
+                "null - все версии. enum перечисляет версии этого сервера."
+            ),
+        })] = None,
+        kind: Annotated[Any, WithJsonSchema({
+            "anyOf": [{"type": "string", "enum": list(SEARCH_KINDS)}, {"type": "null"}],
+            "default": None,
+            "description": "Фильтр по виду объекта; null - без фильтра.",
+        })] = None,
     ) -> Annotated[CallToolResult, SearchPayload]:
         """Гибридный поиск по справке; результат сразу по всем версиям платформы.
 
@@ -271,7 +292,20 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         return _result(searcher.search(query, limit=limit, version=version, kind=kind), kind="search")
 
     @mcp.tool(structured_output=True, annotations=annotations)
-    def object(name: Any = None, version: Any = None) -> Annotated[CallToolResult, ObjectPayload]:
+    def object(
+        name: Annotated[Any, WithJsonSchema({
+            "type": "string",
+            "description": (
+                "Точное имя, путь 'Тип.Метод', английское имя, card:... ID или "
+                "canonical_id из результатов search(). Обязателен."
+            ),
+        })] = None,
+        version: Annotated[Any, WithJsonSchema({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": None,
+            "description": "Версия для основного состояния; null - самая новая. enum - версии сервера.",
+        })] = None,
+    ) -> Annotated[CallToolResult, ObjectPayload]:
         """Всё окружение объекта: сигнатура, параметры, члены, примеры, связи, история.
 
         Args:
@@ -294,14 +328,40 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
 
     @mcp.tool(structured_output=True, annotations=annotations)
     def graph(
-        mode: Any = "neighbors",
-        name: Any = None,
-        source: Any = None,
-        target: Any = None,
-        query: Any = None,
-        relation: Any = None,
-        direction: Any = "both",
-        limit: Any = 20,
+        mode: Annotated[Any, WithJsonSchema({
+            "type": "string", "enum": list(GRAPH_MODES), "default": "neighbors",
+            "description": (
+                "neighbors - связи объекта (нужен name); similar - семантически близкие (name); "
+                "path - кратчайший путь (source+target); edges - поиск по тексту связей (query)."
+            ),
+        })] = "neighbors",
+        name: Annotated[Any, WithJsonSchema({
+            "type": "string",
+            "description": "Объект для neighbors/similar: имя, Тип.Метод, card:... ID или canonical_id.",
+        })] = None,
+        source: Annotated[Any, WithJsonSchema({
+            "type": "string", "description": "Начало пути для mode=path.",
+        })] = None,
+        target: Annotated[Any, WithJsonSchema({
+            "type": "string", "description": "Конец пути для mode=path.",
+        })] = None,
+        query: Annotated[Any, WithJsonSchema({
+            "type": "string",
+            "description": "Текст для mode=edges, например 'возвращает ТаблицаЗначений'.",
+        })] = None,
+        relation: Annotated[Any, WithJsonSchema({
+            "anyOf": [{"type": "string", "enum": sorted(EDGE_TABLES)}, {"type": "null"}],
+            "default": None,
+            "description": "Ограничить тип связи; null - все relation-таблицы.",
+        })] = None,
+        direction: Annotated[Any, WithJsonSchema({
+            "type": "string", "enum": list(GRAPH_DIRECTIONS), "default": "both",
+            "description": "Направление обхода для mode=neighbors.",
+        })] = "both",
+        limit: Annotated[Any, WithJsonSchema({
+            "type": "integer", "minimum": 1, "maximum": 200, "default": 20,
+            "description": "Предел числа результатов (1-200).",
+        })] = 20,
     ) -> Annotated[CallToolResult, GraphPayload]:
         """Связи графа: соседи, похожие, путь, поиск по рёбрам.
 
@@ -357,7 +417,15 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
         return _result(searcher.edges(query, limit=limit, relation=relation), kind="graph")
 
     @mcp.tool(structured_output=True, annotations=annotations)
-    def sql(query: Any = None) -> Annotated[CallToolResult, SQLResult]:
+    def sql(
+        query: Annotated[Any, WithJsonSchema({
+            "type": "string",
+            "description": (
+                "Read-only SurrealQL (SELECT/INFO/SHOW/RETURN) по card, manifest, synonym, "
+                "relation_meta и 10 relation-таблицам. Обязателен."
+            ),
+        })] = None,
+    ) -> Annotated[CallToolResult, SQLResult]:
         """Read-only SurrealQL по таблицам card, manifest, synonym, relation_meta и связям.
 
         Возвращает тот же JSON-объект и в text content, и в structuredContent:
@@ -391,6 +459,29 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
                 "hint": "Ошибка выполнения SQL. Используйте read-only SELECT/INFO/SHOW/RETURN.",
             }
         return _result(payload, kind="sql")
+
+    # Display-side contract completion. Runtime validation intentionally stays
+    # inside the tools (Russian structured errors); these edits only enrich
+    # inputSchema: required markers and the per-server version enum. They are
+    # best-effort: if the library layout changes, tools keep working with the
+    # generated schema as-is.
+    try:
+        for _tname, _req in (("search", ["query"]), ("object", ["name"]), ("sql", ["query"])):
+            _t = mcp._tool_manager.get_tool(_tname)  # noqa: SLF001
+            if _t is not None:
+                _t.parameters["required"] = _req
+                for _rn in _req:
+                    # A required parameter must not advertise a default value.
+                    _t.parameters.get("properties", {}).get(_rn, {}).pop("default", None)
+        if versions:
+            for _tname in ("search", "object"):
+                _t = mcp._tool_manager.get_tool(_tname)  # noqa: SLF001
+                _prop = _t.parameters.get("properties", {}).get("version", {}) if _t else {}
+                for _sub in _prop.get("anyOf", []):
+                    if _sub.get("type") == "string":
+                        _sub["enum"] = list(versions)
+    except Exception:  # pragma: no cover - schema polish must never break serving
+        log.debug("inputSchema completion skipped", exc_info=True)
 
     @mcp.resource("help://stats")
     def stats_resource() -> dict[str, Any]:

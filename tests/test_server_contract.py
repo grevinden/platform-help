@@ -464,3 +464,56 @@ def test_collection_arguments_are_russian_structured_errors() -> None:
         if name == "sql":
             assert result.structured_content["rows"] == []
             assert result.structured_content["count"] == 0
+
+
+def test_input_schemas_are_typed_with_descriptions_enums_defaults() -> None:
+    mcp = _server({"ok": True, "rows": [], "count": 0, "truncated": False})
+    from platform_help.server import GRAPH_DIRECTIONS, GRAPH_MODES, SEARCH_KINDS
+    from platform_help.store import EDGE_TABLES
+
+    tools = {t.name: t for t in mcp._tool_manager.list_tools()}
+    props = {n: t.parameters["properties"] for n, t in tools.items()}
+    assert tools["search"].parameters["required"] == ["query"]
+    assert tools["object"].parameters["required"] == ["name"]
+    assert tools["sql"].parameters["required"] == ["query"]
+    for tname, ps in props.items():
+        for pname, p in ps.items():
+            assert p.get("description"), (tname, pname)
+            assert p.get("type") or p.get("anyOf"), (tname, pname)
+    # Required parameters carry no default in the advertised schema.
+    assert "default" not in props["search"]["query"]
+    assert "default" not in props["object"]["name"]
+    assert "default" not in props["sql"]["query"]
+    # Enums mirror the runtime constants.
+    assert props["graph"]["mode"]["enum"] == list(GRAPH_MODES)
+    assert props["graph"]["direction"]["enum"] == list(GRAPH_DIRECTIONS)
+    assert sorted(EDGE_TABLES) in [v.get("enum") for v in props["graph"]["relation"]["anyOf"]]
+    assert list(SEARCH_KINDS) in [v.get("enum") for v in props["search"]["kind"]["anyOf"]]
+    assert ["8.3.27.2490"] in [v.get("enum") for v in props["search"]["version"]["anyOf"]]
+    assert ["8.3.27.2490"] in [v.get("enum") for v in props["object"]["version"]["anyOf"]]
+    # Integer parameters are bounded and defaults match the function signatures.
+    assert props["search"]["limit"]["minimum"] == 1
+    assert props["search"]["limit"]["maximum"] == 200
+    assert props["search"]["limit"]["default"] == 8
+    assert props["graph"]["limit"]["default"] == 20
+    assert props["graph"]["mode"]["default"] == "neighbors"
+    assert props["graph"]["direction"]["default"] == "both"
+
+
+def test_schema_advises_but_runtime_keeps_russian_errors() -> None:
+    # Values outside the advertised enums must not be rejected by pydantic in
+    # English: the tools validate themselves and answer in Russian with
+    # isError, while non-enum version stays a working (lenient) filter.
+    searcher = object.__new__(Searcher)
+    searcher.versions = ["8.3.27.2490"]
+    searcher.manifest = {}
+    searcher.search = lambda query, **kw: {"query": query, "results": [], "versions": ["8.3.27.2490"]}
+    searcher.neighbors = lambda *a, **kw: {"edges": [], "total_edges": 0}
+    mcp = create_server(searcher)
+    r = _call(mcp._tool_manager.get_tool("search"), {"query": "ТЗ", "kind": "кот"})
+    assert r.is_error is True and "kind" in r.structured_content["error"]
+    assert any("\u0410" <= ch <= "\u044f" for ch in r.structured_content["error"])
+    r = _call(mcp._tool_manager.get_tool("graph"), {"mode": "прыг", "name": "ТаблицаЗначений"})
+    assert r.is_error is True and "Неизвестный mode" in r.structured_content["error"]
+    r = _call(mcp._tool_manager.get_tool("search"), {"query": "ТЗ", "version": "9.9.9"})
+    assert r.is_error is False and r.structured_content["ok"] is True

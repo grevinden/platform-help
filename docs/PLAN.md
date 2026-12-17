@@ -543,3 +543,30 @@ embedding, `_adjacent_edges()` — обход path), переведены на `
 10 relation-таблицам на узел) — собственная цена обхода (одинакова solo и
 «во время», на ux21 и ux22); хвосты под 8 одновременными поисками —
 общепроцессные GIL-паузы (см. выше), не HOL-ожидание сети.
+
+## 23. ux22: типизированные входные схемы инструментов
+
+Каждый параметр `search`/`object`/`graph`/`sql` получает JSON-схему через
+`Annotated[Any, WithJsonSchema({...})]`: `type`, русское `description`,
+`enum` (`mode`, `direction`, `kind`, `relation` — по рантайм-константам
+`GRAPH_MODES`/`GRAPH_DIRECTIONS`/`SEARCH_KINDS`/`EDGE_TABLES`), `default` и
+границы `minimum`/`maximum` для числовых. Runtime-валидация осталась внутри
+инструментов (`_text`/`_integer`/`_arg_error`): pydantic-отсев с английским
+текстом и `structuredContent=null` не включался намеренно.
+
+`required` (`search.query`, `object.name`, `sql.query`) и `enum` версий этого
+сервера дописываются после регистрации инструментов правкой `parameters`
+менеджера (`list_tools` читает его на каждый запрос). Это best-effort блок с
+`try/except`: изменение внутренней раскладки библиотеки не может сломать
+обслуживание. Обязательные параметры очищаются от `default` (required+default
+противоречивы).
+
+Enum носит консультативный характер: `version="9.9.9"` остаётся рабочим
+фильтром (miss по данным, не отказ), а `kind`/`mode` вне enum дают русский
+структурированный ответ с `isError` — поведение зафиксировано тестами
+`test_input_schemas_are_typed_with_descriptions_enums_defaults` и
+`test_schema_advises_but_runtime_keeps_russian_errors`
+(`tests/test_server_contract.py`). Живой `tools/list` на :8035 против эталона
+:8034: у всех четырёх инструментов появились required/enum/description у всех
+параметров; payloads вызовов идентичны эталону (search-IDs совпадают, sql
+побайтово, object идентичен, graph — только порядок relation-id).
