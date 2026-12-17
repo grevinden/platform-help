@@ -768,7 +768,7 @@ class Searcher:
             self._vocab_names = sorted(set(names))
             prefix: dict[str, list[str]] = {}
             for nm in self._vocab_names:
-                prefix.setdefault(nm.lower()[:2], []).append(nm)
+                prefix.setdefault(nm.lower()[:1], []).append(nm)
             self._vocab_prefix = prefix
         return self._vocab
 
@@ -784,17 +784,22 @@ class Searcher:
 
     def _vocab_suggest(self, words: list[str], limit: int = 5) -> list[str]:
         # difflib over prefix buckets of the already-built name list: gate
-        # misses must stay fast — running difflib over all 44k names costs ~1s,
-        # and the DB-trigram _suggest path costs seconds on junk phrases.
+        # misses must stay fast — difflib over all 44k names costs hundreds of
+        # milliseconds per word, and the DB-trigram _suggest path costs seconds
+        # on junk phrases.
         prefix = self._vocab_prefix
         if not prefix:
             return []
         out: list[str] = []
         for word in words:
-            cands = prefix.get(word[:2], [])
-            for cand in difflib.get_close_matches(word, cands, n=3, cutoff=0.66):
-                if cand not in out:
-                    out.append(cand)
+            cands = prefix.get(word[:1], [])
+            # Gate words are lowercase, help names are capitalized: compare on
+            # the lowered copy, return the original spelling.
+            lowered = {c.lower(): c for c in cands}
+            for cand in difflib.get_close_matches(word, list(lowered), n=3, cutoff=0.66):
+                orig = lowered[cand]
+                if orig not in out:
+                    out.append(orig)
         return out[:limit]
 
     def _lexical_probe(self, query: str) -> tuple[bool, bool]:
@@ -1083,7 +1088,7 @@ class Searcher:
             "truncated": truncated_limit,
         }
         # Calibration: scores are relative to the strongest hit of THIS query
-        # (rerank normalization), so a top below 0.85 means every candidate is a
+        # (rerank normalization), so a top below 0.9 means every candidate is a
         # weak match — even if some vector channel rates it "high". Say so
         # explicitly; the keys appear ONLY on weak answers, normal payloads stay
         # byte-compatible with earlier releases.
@@ -1569,7 +1574,7 @@ class Searcher:
             ("$ql IN keys", {"ql": lookup_name.lower()}),
         ):
             rows = self._execute(
-                f"SELECT {CARD_FIELDS} FROM card WHERE {where} LIMIT 40",
+                f"SELECT {CARD_FIELDS} FROM card WHERE {where} ORDER BY version DESC LIMIT 40",
                 params,
             )
             for row in rows[0] if rows else []:

@@ -1107,13 +1107,38 @@ def test_weak_marker_only_without_term_anchor(tmp_path, monkeypatch):
 
 
 def test_vocab_suggest_uses_prefix_buckets():
+    # Single-character buckets: «звачение»-style typos in the second letter must
+    # still find «Значение» (two-letter buckets returned nothing on real junk).
     s = object.__new__(Searcher)
     s._vocab_names = ["Справочник", "Скопировать", "Соответствие"]
-    s._vocab_prefix = {
-        "сп": ["Справочник"],
-        "ск": ["Скопировать"],
-        "со": ["Соответствие"],
-    }
+    s._vocab_prefix = {"с": ["Справочник", "Скопировать", "Соответствие"]}
     assert s._vocab_suggest(["скапировать"]) == ["Скопировать"]
     assert s._vocab_suggest(["zzzz"]) == []
     assert s._vocab_suggest(["справачник", "соотвестствие"]) == ["Справочник", "Соответствие"]
+
+def test_find_object_keeps_newest_states_for_high_fanout_names():
+    # Audit regression (ux23): branches without ORDER BY version DESC truncate a
+    # >40-row name to an arbitrary 40 states, so object(name, version=...) could
+    # miss the newest state and lose version_note (repro: «Получить», 479 rows).
+    # The fake _execute emulates the DB: unsorted branch = first 40 rows.
+    from platform_help.search import Searcher
+
+    s = object.__new__(Searcher)
+    rows = [
+        {"id": f"card:n{i}", "name": "Получить", "kind": "method",
+         "version": f"8.3.{i:03d}.0", "versions": [f"8.3.{i:03d}.0"],
+         "canonical_id": f"c{i}"}
+        for i in range(1, 61)
+    ]
+
+    def fake_execute(sql, params=None):  # noqa: ANN001, ARG001
+        if "name = $q" in sql or "$ql IN keys" in sql:
+            if "ORDER BY version DESC" in sql:
+                return [sorted(rows, key=lambda r: r["version"], reverse=True)[:40]]
+            return [rows[:40]]
+        return [[]]
+
+    s._execute = fake_execute  # type: ignore[method-assign]
+    s._vocab_tokens = lambda: []  # type: ignore[method-assign]
+    found = s._find_object("Получить")
+    assert found and found[0]["version"] == "8.3.060.0"
