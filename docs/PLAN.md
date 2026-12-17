@@ -566,7 +566,16 @@ Enum носит консультативный характер: `version="9.9.9
 структурированный ответ с `isError` — поведение зафиксировано тестами
 `test_input_schemas_are_typed_with_descriptions_enums_defaults` и
 `test_schema_advises_but_runtime_keeps_russian_errors`
-(`tests/test_server_contract.py`). Живой `tools/list` на :8035 против эталона
+(`tests/test_server_contract.py`). Границы `limit`
+описывают реальное поведение: `search.limit` максимум 50 (жёсткий срез с
+`truncated`), у `graph.limit` жёсткого серверного среза нет — это указано в
+description вместо выдуманного `maximum`. Строковые необязательные параметры
+(`graph.name/source/target/query`) объявлены через `anyOf [string, null]`,
+чтобы `default: null` не противоречил типу. Известная узкая тропинка
+транспорта: modern streamable-http умеет брать параметры из заголовков
+`Mcp-Param-*`, и на этом пути схема применяется строго (несоответствие = 400);
+вызовы телом не затронуты, для заголовков enum/bounds становятся
+контрактными. Живой `tools/list` на :8035 против эталона
 :8034: у всех четырёх инструментов появились required/enum/description у всех
 параметров; payloads вызовов идентичны эталону (search-IDs совпадают, sql
 побайтово, object идентичен, graph — только порядок relation-id).

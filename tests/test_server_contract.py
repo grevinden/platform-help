@@ -493,7 +493,11 @@ def test_input_schemas_are_typed_with_descriptions_enums_defaults() -> None:
     assert ["8.3.27.2490"] in [v.get("enum") for v in props["object"]["version"]["anyOf"]]
     # Integer parameters are bounded and defaults match the function signatures.
     assert props["search"]["limit"]["minimum"] == 1
-    assert props["search"]["limit"]["maximum"] == 200
+    assert props["search"]["limit"]["maximum"] == 50  # реальный серверный срез
+    assert "maximum" not in props["graph"]["limit"]  # жёсткого среза у graph нет
+    for pname in ("name", "source", "target", "query"):
+        variants = props["graph"][pname]["anyOf"]
+        assert {"type": "string"} in variants and {"type": "null"} in variants, pname
     assert props["search"]["limit"]["default"] == 8
     assert props["graph"]["limit"]["default"] == 20
     assert props["graph"]["mode"]["default"] == "neighbors"

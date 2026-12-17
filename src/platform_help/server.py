@@ -242,8 +242,11 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             ),
         })] = None,
         limit: Annotated[Any, WithJsonSchema({
-            "type": "integer", "minimum": 1, "maximum": 200, "default": 8,
-            "description": "Сколько объектов вернуть (1-200, по умолчанию 8).",
+            "type": "integer", "minimum": 1, "maximum": 50, "default": 8,
+            "description": (
+                "Сколько объектов вернуть (по умолчанию 8). Значения больше 50 "
+                "урезаются сервером до 50 с флагом truncated."
+            ),
         })] = 8,
         version: Annotated[Any, WithJsonSchema({
             "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -336,17 +339,19 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             ),
         })] = "neighbors",
         name: Annotated[Any, WithJsonSchema({
-            "type": "string",
+            "anyOf": [{"type": "string"}, {"type": "null"}], "default": None,
             "description": "Объект для neighbors/similar: имя, Тип.Метод, card:... ID или canonical_id.",
         })] = None,
         source: Annotated[Any, WithJsonSchema({
-            "type": "string", "description": "Начало пути для mode=path.",
+            "anyOf": [{"type": "string"}, {"type": "null"}], "default": None,
+            "description": "Начало пути для mode=path.",
         })] = None,
         target: Annotated[Any, WithJsonSchema({
-            "type": "string", "description": "Конец пути для mode=path.",
+            "anyOf": [{"type": "string"}, {"type": "null"}], "default": None,
+            "description": "Конец пути для mode=path.",
         })] = None,
         query: Annotated[Any, WithJsonSchema({
-            "type": "string",
+            "anyOf": [{"type": "string"}, {"type": "null"}], "default": None,
             "description": "Текст для mode=edges, например 'возвращает ТаблицаЗначений'.",
         })] = None,
         relation: Annotated[Any, WithJsonSchema({
@@ -359,8 +364,11 @@ def create_server(searcher: Searcher, *, name: str = "platform-help") -> MCPServ
             "description": "Направление обхода для mode=neighbors.",
         })] = "both",
         limit: Annotated[Any, WithJsonSchema({
-            "type": "integer", "minimum": 1, "maximum": 200, "default": 20,
-            "description": "Предел числа результатов (1-200).",
+            "type": "integer", "minimum": 1, "default": 20,
+            "description": (
+                "Предел числа результатов (по умолчанию 20; жёсткого серверного "
+                "среза нет, для neighbors практически разумно до ~200)."
+            ),
         })] = 20,
     ) -> Annotated[CallToolResult, GraphPayload]:
         """Связи графа: соседи, похожие, путь, поиск по рёбрам.
