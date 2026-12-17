@@ -142,7 +142,15 @@ def test_stress_mixed_operations_thread_safe() -> None:
     s._find_object = lambda name, **kw: [  # type: ignore[method-assign]
         {"id": "card:x1", "name": "ТаблицаЗначений", "kind": "type"}
     ]
-    s._execute = lambda q, p=None: [[]]  # type: ignore[assignment]
+
+    def _stub_execute(q, p=None):  # noqa: ANN001, ARG001
+        # Return a real embedding only for similar()'s vector lookup so it does
+        # not exit early at vector=None: coverage must reach _dense_rows/_group.
+        if "SELECT embedding FROM ONLY" in q:
+            return [{"embedding": [0.1, 0.2, 0.3]}]
+        return [[]]
+
+    s._execute = _stub_execute  # type: ignore[assignment]
     errors: list[BaseException] = []
 
     def worker(i: int) -> None:

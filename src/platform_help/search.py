@@ -351,7 +351,8 @@ class Searcher:
 
     def stats(self) -> dict[str, Any]:
         with self._db_lock:
-            return _plain(stats(self.db))
+            raw = stats(self.db)
+        return _plain(raw)
 
     def _execute(self, query: str, params: dict[str, Any] | None = None) -> Any:
         # Shared path for every SurrealKV query this class issues: holds _db_lock
@@ -2263,43 +2264,42 @@ class Searcher:
             cap_note = f"LIMIT {requested} уменьшен до 200: MCP sql возвращает не более 200 строк. Уточните WHERE или используйте агрегат."
             rewrite_note = (rewrite_note + " " if rewrite_note else "") + cap_note
             limit_capped = True
-        with self._db_lock:
-            try:
-                raw = self._execute(query, params)
-                out = _plain(raw)
-            except Exception as exc:
-                msg = str(exc)
-                hint = (
-                    "Проверьте синтаксис SurrealQL и имена таблиц/полей (card, relation_meta, manifest, synonym, has_method, returns_type, ...). "
-                    "Для кириллических имён полей и псевдонимов используйте backticks (`Имя`) или ASCII-псевдоним (AS total)."
+        try:
+            raw = self._execute(query, params)
+        except Exception as exc:
+            msg = str(exc)
+            hint = (
+                "Проверьте синтаксис SurrealQL и имена таблиц/полей (card, relation_meta, manifest, synonym, has_method, returns_type, ...). "
+                "Для кириллических имён полей и псевдонимов используйте backticks (`Имя`) или ASCII-псевдоним (AS total)."
+            )
+            if 'parse' in msg.lower() or 'syntax' in msg.lower():
+                hint = "Синтаксическая ошибка SurrealQL. " + hint
+            resp = {"ok": False, "is_error": True, "error": msg, "query": query, "hint": hint}
+            if 'parse' in msg.lower() and re.search(r"\bAS\s+['\"`]?[А-Яа-яЁё]", query, re.IGNORECASE):
+                resp["error_ru"] = (
+                    "Синтаксическая ошибка SurrealQL. Возможная причина: кириллический псевдоним после AS "
+                    "или кириллическое имя поля без backticks. Используйте ASCII-псевдоним (AS total) "
+                    "или обратные кавычки для кириллического имени; исходное сообщение сохранено в error."
                 )
-                if 'parse' in msg.lower() or 'syntax' in msg.lower():
-                    hint = "Синтаксическая ошибка SurrealQL. " + hint
-                resp = {"ok": False, "is_error": True, "error": msg, "query": query, "hint": hint}
-                if 'parse' in msg.lower() and re.search(r"\bAS\s+['\"`]?[А-Яа-яЁё]", query, re.IGNORECASE):
-                    resp["error_ru"] = (
-                        "Синтаксическая ошибка SurrealQL. Возможная причина: кириллический псевдоним после AS "
-                        "или кириллическое имя поля без backticks. Используйте ASCII-псевдоним (AS total) "
-                        "или обратные кавычки для кириллического имени; исходное сообщение сохранено в error."
-                    )
-                elif "does not exist" in msg.lower() or "unknown table" in msg.lower():
-                    resp["error_ru"] = (
-                        "Таблица, поле или record ID не найдены. Проверьте имена таблиц (card, manifest, synonym, "
-                        "relation_meta, has_method, returns_type и другие связи) и синтаксис SurrealQL. "
-                        "Исходное сообщение движка сохранено в error."
-                    )
-                elif not re.search(r"[А-Яа-яЁё]", msg):
-                    lead = (
-                        "Синтаксическая ошибка SurrealQL."
-                        if "parse" in msg.lower() or "syntax" in msg.lower()
-                        else "Ошибка выполнения SurrealQL."
-                    )
-                    resp["error_ru"] = (
-                        f"{lead} Проверьте синтаксис, имена таблиц/полей и типы значений. "
-                        "Исходное сообщение движка сохранено в error."
-                    )
-                return resp
+            elif "does not exist" in msg.lower() or "unknown table" in msg.lower():
+                resp["error_ru"] = (
+                    "Таблица, поле или record ID не найдены. Проверьте имена таблиц (card, manifest, synonym, "
+                    "relation_meta, has_method, returns_type и другие связи) и синтаксис SurrealQL. "
+                    "Исходное сообщение движка сохранено в error."
+                )
+            elif not re.search(r"[А-Яа-яЁё]", msg):
+                lead = (
+                    "Синтаксическая ошибка SurrealQL."
+                    if "parse" in msg.lower() or "syntax" in msg.lower()
+                    else "Ошибка выполнения SurrealQL."
+                )
+                resp["error_ru"] = (
+                    f"{lead} Проверьте синтаксис, имена таблиц/полей и типы значений. "
+                    "Исходное сообщение движка сохранено в error."
+                )
+            return resp
 
+        out = _plain(raw)
         def _trim(v, depth=0):
             if depth > 6:
                 return v
