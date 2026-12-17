@@ -9,7 +9,9 @@ one answer shows the object in every indexed platform version at once.
 
 from __future__ import annotations
 
+import bisect
 import copy
+import difflib
 import logging
 import re
 import threading
@@ -160,6 +162,23 @@ def _method_intent(query: str) -> bool:
     return bool(_METHOD_INTENT_RE.search((query or "").lower().replace("ё", "е")))
 
 
+def _vocab_tokenize(text: str) -> list[str]:
+    """Lowercase word stems of one card name/alias: whole token plus camelCase parts.
+
+    Used only for the all-unknown-word junk gate, so precision matters in one
+    direction only: every real 1С term must find itself here; over-accepting
+    costs a full pipeline run, false rejection must not happen.
+    """
+    out: list[str] = []
+    for part in re.split(r"[^0-9A-Za-zА-Яа-яЁё]+", text or ""):
+        if not part:
+            continue
+        for sub in re.sub(r"(?<!^)(?=[А-ЯЁ])", " ", part).lower().replace("ё", "е").split():
+            if len(sub) >= 3:
+                out.append(sub)
+    return out
+
+
 def _plain(value: Any) -> Any:
     if isinstance(value, RecordID):
         return str(value)
@@ -305,6 +324,13 @@ class Hit:
 class Searcher:
     """Owns the database handle, the sidecar and the embedding client."""
 
+    # Corpus term prefixes for the junk gate; None = not built yet. Instances
+    # built via object.__new__ in tests get this default transparently.
+    _vocab: list[str] | None = None
+    _vocab_names: list[str] | None = None
+    _vocab_prefix: dict[str, list[str]] | None = None
+    _exact_lower: dict[str, list[str]] | None = None
+
     def __init__(
         self,
         db_path: str | Path,
@@ -397,12 +423,32 @@ class Searcher:
 
     # -- individual channels --------------------------------------------
     def _exact(self, query: str) -> list[str]:
-        rows = self._execute(
-            "SELECT id FROM card WHERE name = $q OR $ql IN keys "
-            "OR string::lowercase(name) = $ql OR english_name = $q LIMIT 40",
-            {"q": query, "ql": query.lower()},
-        )
-        return [str(row["id"]) for row in (rows[0] if rows else [])]
+        # Indexed equality probes (card_name / card_keys / card_english) plus an
+        # in-memory case-insensitive name map. One OR with string::lowercase(name)
+        # used to cover all four, but the function term disabled index usage and
+        # made every exact lookup a ~0.9 s full scan (measured on the 3-version
+        # corpus); case-folding semantics are unchanged.
+        ql = query.lower()
+        found: list[str] = []
+        seen: set[str] = set()
+        for sql, params in (
+            ("SELECT id FROM card WHERE name = $q LIMIT 40", {"q": query}),
+            ("SELECT id FROM card WHERE $ql IN keys LIMIT 40", {"ql": ql}),
+            ("SELECT id FROM card WHERE english_name = $q LIMIT 40", {"q": query}),
+        ):
+            rows = self._execute(sql, params)
+            for row in rows[0] if rows else []:
+                rid = str(row["id"])
+                if rid not in seen:
+                    seen.add(rid)
+                    found.append(rid)
+        if self._exact_lower is None:
+            self._vocab_tokens()
+        for rid in (self._exact_lower or {}).get(ql, []):
+            if rid not in seen:
+                seen.add(rid)
+                found.append(rid)
+        return found[:40]
 
     def _synonym_ids(self, query: str) -> list[str]:
         """Exact hits under the other language of the same name."""
@@ -689,6 +735,68 @@ class Searcher:
         return [groups[key] for key in order]
 
     # -- public API ------------------------------------------------------
+    def _vocab_tokens(self) -> list[str]:
+        # Corpus-derived vocabulary (names, type_names, aka), built once per
+        # process, only when the junk gate needs it. One regular SELECT:
+        # rows arrive as [[{...}, ...]].
+        if self._vocab is None:
+            self._exact_lower = {}
+            toks: set[str] = set()
+            names: list[str] = []
+            try:
+                rows = self._execute("SELECT id, name, type_name, aka FROM card")
+            except Exception as exc:  # pragma: no cover - gate degrades to pass-through
+                log.debug("vocab build failed: %s", exc)
+                self._exact_lower = {}
+                return []
+            for row in (rows[0] if rows and rows[0] else []):
+                if not isinstance(row, dict):
+                    continue
+                for field in ("name", "type_name"):
+                    value = row.get(field)
+                    if value:
+                        toks.update(_vocab_tokenize(str(value)))
+                aka = row.get("aka")
+                if isinstance(aka, (list, tuple)):
+                    for item in aka:
+                        toks.update(_vocab_tokenize(str(item)))
+                nm = row.get("name")
+                if nm and not _is_junk_name(str(nm)):
+                    names.append(str(nm))
+                    self._exact_lower.setdefault(str(nm).lower(), []).append(str(row.get("id")))
+            self._vocab = sorted(toks)
+            self._vocab_names = sorted(set(names))
+            prefix: dict[str, list[str]] = {}
+            for nm in self._vocab_names:
+                prefix.setdefault(nm.lower()[:2], []).append(nm)
+            self._vocab_prefix = prefix
+        return self._vocab
+
+    @staticmethod
+    def _help_word(word: str, vocab: list[str]) -> bool:
+        # True when the word could be a declined form of some help term:
+        # some vocab token starts with the word minus its ending (or equals it).
+        stem = word[:-1]
+        if len(stem) < 4:
+            return True
+        i = bisect.bisect_left(vocab, stem)
+        return i < len(vocab) and vocab[i].startswith(stem)
+
+    def _vocab_suggest(self, words: list[str], limit: int = 5) -> list[str]:
+        # difflib over prefix buckets of the already-built name list: gate
+        # misses must stay fast — running difflib over all 44k names costs ~1s,
+        # and the DB-trigram _suggest path costs seconds on junk phrases.
+        prefix = self._vocab_prefix
+        if not prefix:
+            return []
+        out: list[str] = []
+        for word in words:
+            cands = prefix.get(word[:2], [])
+            for cand in difflib.get_close_matches(word, cands, n=3, cutoff=0.66):
+                if cand not in out:
+                    out.append(cand)
+        return out[:limit]
+
     def _lexical_probe(self, query: str) -> tuple[bool, bool]:
         """Cheap lexical probe: (any candidate, strong exact/FTS candidate). No embeddings."""
         if not query:
@@ -830,6 +938,37 @@ class Searcher:
                 "query": query, "results": [], "suggestions": [], "versions": self.versions,
                 "hint": "Запрос не содержит узнаваемых терминов справки 1С. Используйте search() с точным именем объекта/метода или ключевыми словами 1С (например 'ТаблицаЗначений НайтиСтроки').",
             })
+        # Russian prose is not gated by language alone (valid queries can lack
+        # any single known term), but when NO content word of the query resembles
+        # any card name/alias AND full-text stays silent, dense/colbert reliably
+        # return unrelated cards with confident scores (~0.9 «Вставить» for a
+        # query about aquariums). Treat as confident miss: no embeddings, no rerank.
+        if re.search(r"[А-Яа-яЁё]", query):
+            content = [t for t in qtokens if len(t) >= 5 and re.search(r"[А-Яа-яЁё]", t)]
+            if len(content) >= 3:
+                vocab = self._vocab_tokens()
+                if vocab and not any(self._help_word(w, vocab) for w in content):
+                    # Only a NAMES-level anchor rescues the query: prose FTS on
+                    # card_text matches filler like «сколько» and previously let
+                    # «сколько звёзд на небе зимой» return «Число» at score 0.84.
+                    if not (
+                        self._exact(query)
+                        or self._synonym_ids(query)
+                        or self._fts("name_words", "card_words_fts", query, limit=10)
+                    ):
+                        return self._remember_miss(miss_key, {
+                            "query": query,
+                            "results": [],
+                            "suggestions": self._vocab_suggest(content),
+                            "versions": self.versions,
+                            "hint": (
+                                "Ни одно содержательное слово запроса не похоже на термины справки 1С, "
+                                "полнотекстовый поиск тоже молчит: это осознанный промах, векторные "
+                                "кандидаты не выдаются. Уточните запрос терминами 1С (например "
+                                "'ТаблицаЗначений НайтиСтроки') или начните с object('Тип') и "
+                                "graph(mode='neighbors')."
+                            ),
+                        })
         with self._cache_lock:
             cached = self._miss_cache.get(miss_key)
             if cached is not None:
@@ -943,6 +1082,21 @@ class Searcher:
             "versions": self.versions,
             "truncated": truncated_limit,
         }
+        # Calibration: scores are relative to the strongest hit of THIS query
+        # (rerank normalization), so a top below 0.85 means every candidate is a
+        # weak match — even if some vector channel rates it "high". Say so
+        # explicitly; the keys appear ONLY on weak answers, normal payloads stay
+        # byte-compatible with earlier releases.
+        if payload["results"]:
+            best = max(float(g.get("score") or 0.0) for g in payload["results"])
+            if best < 0.9:
+                payload["weak"] = True
+                payload["weak_note"] = (
+                    f"Низкая уверенность: лучший score {best:.2f} ниже 0.90 — это совпадения"
+                    " на уровне похожих слов/семантики, а не точных терминов справки."
+                    " Уточните запрос термином 1С, или используйте graph(mode='neighbors')"
+                    " от близкого типа / object() по точному имени."
+                )
         # Data-driven hint for overloaded method names in prose queries: the
         # agent usually needs an owner type, not ten unrelated `Записать` cards.
         owners_by_method: dict[str, set[str]] = {}
@@ -1404,14 +1558,34 @@ class Searcher:
         alias = ALIASES.get(name.lower().replace('ё', 'е'))
         lookup_name = alias or name
 
-        rows = self._execute(
-            f"SELECT {CARD_FIELDS} FROM card WHERE name = $q OR $ql IN keys "
-            f"OR string::lowercase(name) = $ql "
-            f"{'AND $version IN versions' if version else ''} "
-            f"ORDER BY version DESC LIMIT 40",
-            {"q": lookup_name, "ql": lookup_name.lower(), "version": version},
-        )
-        found = [_plain(row) for row in (rows[0] if rows else [])]
+        # Split of the former single OR-with-string::lowercase scan (see _exact).
+        # Semantics preserved operand-by-operand: in the old query the version
+        # clause bound ONLY to the case-folded branch (SurrealQL AND binds
+        # tighter than OR), so exact-name/keys matches always pass and a missing
+        # requested version surfaces later as version_note, not as a miss.
+        found_by_id: dict[str, dict[str, Any]] = {}
+        for where, params in (
+            ("name = $q", {"q": lookup_name}),
+            ("$ql IN keys", {"ql": lookup_name.lower()}),
+        ):
+            rows = self._execute(
+                f"SELECT {CARD_FIELDS} FROM card WHERE {where} LIMIT 40",
+                params,
+            )
+            for row in rows[0] if rows else []:
+                plain = _plain(row)
+                rid = str(plain.get("id") or "")
+                if rid:
+                    found_by_id.setdefault(rid, plain)
+        if self._exact_lower is None:
+            self._vocab_tokens()
+        lower_ids = [r for r in (self._exact_lower or {}).get(lookup_name.lower(), []) if r not in found_by_id]
+        if lower_ids:
+            for rid, plain in self._load_cards(lower_ids).items():
+                if version and version not in (plain.get("versions") or []):
+                    continue
+                found_by_id.setdefault(rid, plain)
+        found = sorted(found_by_id.values(), key=lambda r: str(r.get("version") or ""), reverse=True)[:40]
         if not found and "." in lookup_name:
             parent, member = lookup_name.rsplit(".", 1)
             # Alias can target owner type too (e.g. КолонкиТаблицыЗначений.Добавить).

@@ -1022,3 +1022,98 @@ def test_object_result_is_cached(monkeypatch, tmp_path):
     finally:
         s.close()
 
+
+
+def test_cyrillic_junk_is_confident_miss_before_collect(tmp_path, monkeypatch):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        def _boom(*a, **kw):
+            raise AssertionError("_collect must not run when every content word is unknown")
+        monkeypatch.setattr(s, "_collect", _boom)
+        miss = s.search("муравейник из кубиков сахара", limit=5)
+        assert miss["results"] == []
+        assert "осознанный промах" in miss["hint"]
+        # Second call hits the miss cache — still no pipeline, same shape.
+        again = s.search("муравейник из кубиков сахара", limit=5)
+        assert again["results"] == [] and "осознанный промах" in again["hint"]
+    finally:
+        s.close()
+
+
+def test_russian_query_with_known_terms_keeps_full_pipeline(tmp_path, monkeypatch):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        calls: list[str] = []
+
+        def _fake_collect(query, *, version=None):
+            calls.append(query)
+            return {}, {}
+
+        monkeypatch.setattr(s, "_collect", _fake_collect)
+        res = s.search("как скопировать таблицу значений целиком", limit=3)
+        assert calls, "known help terms (скопировать/таблица/значения) must pass the gate"
+        assert "осознанный промах" not in (res.get("hint") or "")
+    finally:
+        s.close()
+
+
+def test_vocab_word_matching_uses_declension_stems():
+    vocab = sorted(["скопировать", "таблица", "значений", "значениеколонки", "колонки"])
+    assert Searcher._help_word("скопировать", vocab)   # exact stem
+    assert Searcher._help_word("таблицу", vocab)       # таблиц + u
+    assert Searcher._help_word("колонка", vocab)       # колонк
+    assert not Searcher._help_word("муравейник", vocab)
+    assert not Searcher._help_word("аквариуме", vocab)
+
+def test_weak_marker_only_without_term_anchor(tmp_path, monkeypatch):
+    db_path = tmp_path / "db"
+    sidecar = tmp_path / "sidecar"
+    _seed(db_path, sidecar)
+    s = Searcher(db_path, sidecar, embed_url=None, rerank=False)
+    try:
+        from platform_help.search import Hit
+
+        def fake_collect(query, *, version=None):
+            return {"card_m1": Hit("card_m1", score=0.8, sources={"dense": 1.0, "rerank": 0.8})}, {}
+
+        def fake_group(hits):
+            return [{
+                "id": "card_m1", "name": "Скопировать", "kind": "method",
+                "score": 0.8, "sources": {"dense": 1.0, "rerank": 0.8},
+            }]
+
+        monkeypatch.setattr(s, "_collect", fake_collect)
+        monkeypatch.setattr(s, "_group", fake_group)
+        res = s.search("таблица значений целиком скопировать", limit=3)
+        assert res["results"] and res.get("weak") is True
+        assert "Низкая уверенность" in res["weak_note"]
+
+        def fake_group_strong(hits):
+            res = fake_group(hits)
+            res[0]["score"] = 0.95
+            return res
+
+        monkeypatch.setattr(s, "_group", fake_group_strong)
+        res2 = s.search("таблица значений целиком скопировать другой", limit=3)
+        assert res2["results"] and "weak" not in res2
+    finally:
+        s.close()
+
+
+def test_vocab_suggest_uses_prefix_buckets():
+    s = object.__new__(Searcher)
+    s._vocab_names = ["Справочник", "Скопировать", "Соответствие"]
+    s._vocab_prefix = {
+        "сп": ["Справочник"],
+        "ск": ["Скопировать"],
+        "со": ["Соответствие"],
+    }
+    assert s._vocab_suggest(["скапировать"]) == ["Скопировать"]
+    assert s._vocab_suggest(["zzzz"]) == []
+    assert s._vocab_suggest(["справачник", "соотвестствие"]) == ["Справочник", "Соответствие"]
