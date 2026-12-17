@@ -1778,8 +1778,8 @@ class Searcher:
                 "hint": "Укажите точное имя объекта или Type.Member из результатов search(); также принимаются record/canonical ID.",
             }
         card = rows[0]
-        full = execute(
-            self.db, "SELECT embedding FROM ONLY $id",
+        full = self._execute(
+            "SELECT embedding FROM ONLY $id",
             {"id": RecordID("card", card["id"].split(":", 1)[1])},
         )
         vector = full[0].get("embedding") if full and full[0] else None
@@ -1983,8 +1983,8 @@ class Searcher:
         found: list[tuple[str, str]] = []
         for table in RELATION_TABLES:
             try:
-                result = execute(
-                    self.db, f"SELECT ->{table}->card AS out FROM ONLY $id", {"id": rid}
+                result = self._execute(
+                    f"SELECT ->{table}->card AS out FROM ONLY $id", {"id": rid}
                 )
                 row = result[0] if result and result[0] else {}
                 for item in (row.get("out") if isinstance(row, dict) else None) or []:

@@ -148,7 +148,7 @@ def test_stress_mixed_operations_thread_safe() -> None:
     def worker(i: int) -> None:
         try:
             for j in range(25):
-                op = (i + j) % 6
+                op = (i + j) % 7
                 if op == 0:
                     s.search(f"ТаблицаЗначений {i}", limit=5)
                 elif op == 1:
@@ -159,8 +159,10 @@ def test_stress_mixed_operations_thread_safe() -> None:
                     s.neighbors("ТаблицаЗначений")
                 elif op == 4:
                     s.edges("возвращает", limit=3)
-                else:
+                elif op == 5:
                     s.path("ТаблицаЗначений", "Колонка")
+                else:
+                    s.similar("ТаблицаЗначений")
         except BaseException as exc:  # noqa: BLE001 - collect, then fail the test
             errors.append(exc)
 
