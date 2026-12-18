@@ -545,3 +545,6 @@ platform-help eval --db data/db --sidecar data/sidecar \
   Подробности и методика: `docs/PLAN.md` §24.
 
 Новые тесты — 8, всего 155; `ruff` и `pytest` зелёные.
+
+Образ: `ghcr.io/grevinden/platform-help:8.3.27.2490-ux23`, digest
+`sha256:0f010e84a01eda4960b5ab0c1171720878ab033ad740d5c50f4ad6986b3ede97`.
