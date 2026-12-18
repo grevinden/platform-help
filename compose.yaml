@@ -1,0 +1,16 @@
+services:
+  platform-help:
+    image: ghcr.io/grevinden/platform-help:8.3.27.2490
+    container_name: platform-help
+    restart: unless-stopped
+    ports:
+      - "43432:8000"
+    environment:
+      # Сервис эмбеддингов для смыслового поиска (значение по умолчанию совпадает с образом).
+      PLATFORM_HELP_EMBED_URL: ${PLATFORM_HELP_EMBED_URL:-http://192.168.1.99:60174}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket,sys; s=socket.create_connection(('127.0.0.1',8000),2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
