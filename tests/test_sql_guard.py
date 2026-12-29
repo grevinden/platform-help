@@ -46,6 +46,7 @@ def test_read_only_queries_pass(query: str) -> None:
         "SELECT * FROM card WHERE name = 'x' -- ;\nDELETE card",
         "RETURN http::get('http://example.com')",
         "SELECT surreal::version()",
+        "SELECT surreal:table('card')",
         "LET $x = 1",
         "LIVE SELECT * FROM card",
         "",
@@ -55,3 +56,30 @@ def test_read_only_queries_pass(query: str) -> None:
 def test_mutating_queries_are_rejected(query: str) -> None:
     with pytest.raises(ValueError):
         ensure_read_only(query)
+
+
+def test_delete_reports_mutation_not_typo() -> None:
+    # R141/F-2: DELETE is a real mutation, not a typo for SELECT.
+    with pytest.raises(ValueError) as exc:
+        ensure_read_only("DELETE card")
+    msg = str(exc.value)
+    assert "запрещена" in msg.lower() or "read-only" in msg.lower()
+    assert "опечатка" not in msg.lower()
+
+
+def test_update_reports_mutation() -> None:
+    with pytest.raises(ValueError) as exc:
+        ensure_read_only("UPDATE card SET name='x'")
+    assert "запрещена" in str(exc.value).lower()
+
+
+def test_hash_comments_match_engine_semantics():
+    # R72 / fb-f1050df83b50: the engine accepts '#'-comments, so the guard
+    # strips them like '--'; hiding forbidden words behind '#' must NOT trip,
+    # but real mutations after ';' still must.
+    from platform_help.search import ensure_read_only
+
+    ok = ensure_read_only("SELECT name FROM card LIMIT 1 # DELETE FROM card")
+    assert ok.startswith("SELECT")
+    with pytest.raises(ValueError):
+        ensure_read_only("SELECT name FROM card; DELETE FROM card # x")

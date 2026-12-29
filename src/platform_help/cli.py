@@ -70,17 +70,40 @@ def _serve(args: argparse.Namespace) -> int:
         rerank=not args.no_rerank,
         rerank_pool=args.rerank_pool,
     )
-    mcp = create_server(searcher, name=args.name)
+    # Bring rerank/embedding services out of cold state before accepting
+    # connections, so the first search ranks like every later one
+    # (audit R56 / fb-3cd53a16d130).
+    warmed = searcher.warmup()
+    print(f"Разогрев сервисов: {warmed}", flush=True)
+    # Warm state decays between requests: the backend answers in milliseconds
+    # when hot and stalls to seconds after idle, landing on the agent's call as
+    # a degraded answer. Keep it hot in the background and report the state in
+    # help://stats (backend_keepalive). --keepalive 0 disables the thread.
+    if getattr(args, "keepalive", 20.0) > 0 and searcher.embed is not None:
+        searcher.start_keepalive(args.keepalive)
+        print(f"Фоновый прогрев бэкенда: каждые {args.keepalive} с", flush=True)
+    mcp = create_server(searcher, name=args.name, feedback_path=args.feedback_path)
     try:
         if args.transport == "stdio":
             mcp.run("stdio")
         else:
-            mcp.run(
-                "streamable-http",
-                host=args.host,
-                port=args.port,
+            import uvicorn
+
+            from .server import RussianTransportErrorsMiddleware
+
+            app = mcp.streamable_http_app(
                 streamable_http_path=args.path,
                 json_response=args.json_response,
+                host=args.host,
+            )
+            # Session-less traffic gets a Russian JSON-RPC error instead of
+            # the SDK's English text (audit R48).
+            app.add_middleware(RussianTransportErrorsMiddleware, path=args.path)
+            uvicorn.run(
+                app,
+                host=args.host,
+                port=args.port,
+                log_level=mcp.settings.log_level.lower(),
             )
     finally:
         searcher.close()
@@ -206,12 +229,26 @@ def parser() -> argparse.ArgumentParser:
     serve_cmd.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     serve_cmd.add_argument("--no-rerank", action="store_true")
     serve_cmd.add_argument(
+        "--keepalive",
+        type=float,
+        default=20.0,
+        help="пауза между фоновыми прогревами внешнего бэкенда, с (0 — выключить)",
+    )
+    serve_cmd.add_argument(
         "--rerank-pool",
         type=int,
-        default=200,
-        help="сколько кандидатов отдавать cross-encoder (по умолчанию 200)",
+        default=10,
+        help="сколько кандидатов отдавать cross-encoder (по умолчанию 10; на золотом наборе mrr/ndcg не хуже пула 200)",
     )
     serve_cmd.add_argument("--json-response", action="store_true")
+    serve_cmd.add_argument(
+        "--feedback-path",
+        default=None,
+        help=(
+            "файл отзывов агентов (по умолчанию feedback.jsonl рядом с --db); "
+            "инструмент feedback доступен агентам через MCP"
+        ),
+    )
     serve_cmd.set_defaults(func=_serve)
 
     stats_cmd = sub.add_parser("stats", help="показать состав базы")
@@ -230,8 +267,8 @@ def parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument(
         "--rerank-pool",
         type=int,
-        default=200,
-        help="сколько кандидатов отдавать cross-encoder (по умолчанию 200)",
+        default=10,
+        help="сколько кандидатов отдавать cross-encoder (по умолчанию 10; на золотом наборе mrr/ndcg не хуже пула 200)",
     )
     eval_cmd.add_argument("--output", default=None, help="куда сохранить отчёт JSON")
     eval_cmd.add_argument("--fail-under-mrr", type=float, default=None, help="порог mrr@k")

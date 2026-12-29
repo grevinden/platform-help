@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,12 +36,38 @@ class EmbeddingService:
 
     def __init__(self, base_url: str, *, timeout: float = 300.0, retries: int = 4) -> None:
         self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
         self.retries = retries
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=timeout,
             headers={"User-Agent": USER_AGENT},
         )
+        # R178/N-2: thread-local wall budget shared by the query-time backend
+        # calls (hybrid, ColBERT, rerank) of one search. Bulk builds do not
+        # call begin_request and keep the permissive default timeout.
+        self._deadline = threading.local()
+
+    def begin_request(self, budget: float) -> None:
+        """Start a per-search external backend budget (reentrant per thread)."""
+        depth = int(getattr(self._deadline, "depth", 0))
+        self._deadline.depth = depth + 1
+        if depth == 0:
+            self._deadline.until = time.monotonic() + budget
+
+    def end_request(self) -> None:
+        """Close one nesting level of the per-search budget."""
+        depth = max(0, int(getattr(self._deadline, "depth", 0)) - 1)
+        self._deadline.depth = depth
+        if depth == 0:
+            self._deadline.until = None
+
+    def budget_left(self) -> float | None:
+        """Remaining seconds of the active request budget, or None."""
+        until = getattr(self._deadline, "until", None)
+        if until is None:
+            return None
+        return max(0.0, until - time.monotonic())
 
     def close(self) -> None:
         self._client.close()
@@ -52,6 +79,13 @@ class EmbeddingService:
         self.close()
 
     def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        left = self.budget_left()
+        if left is not None and left <= 0:
+            raise RuntimeError(
+                f"embeddings service unavailable (request_budget_exhausted): {method} {url}"
+            )
+        if left is not None:
+            kwargs["timeout"] = min(float(self.timeout), left)
         last: Exception | None = None
         for attempt in range(self.retries):
             try:
@@ -63,9 +97,12 @@ class EmbeddingService:
                 return response
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last = exc
-                delay = min(2**attempt, 15)
-                log.warning("%s %s failed (%s), retry in %ss", method, url, exc, delay)
-                time.sleep(delay)
+                # Never sleep after the final attempt: retry backoff used to add
+                # 1+2+4+8s to a failing interactive search (audit finding).
+                if attempt + 1 < self.retries:
+                    delay = min(2**attempt, 15)
+                    log.warning("%s %s failed (%s), retry in %ss", method, url, exc, delay)
+                    time.sleep(delay)
         raise RuntimeError(f"embeddings service unavailable: {method} {url}: {last}")
 
     def health(self) -> dict[str, Any]:
