@@ -45,12 +45,17 @@ MCP-сервером. В одной базе лежат несколько ве�
 
 Схема деплоя A: прод **тянет готовый образ из ghcr**, сборка на машине
 пользователя не производится. `compose.yaml` использует
-`image: ghcr.io/grevinden/platform-help:latest`; ghcr требует логин токеном со
-scope `read:packages`:
+`image: ghcr.io/grevinden/platform-help:latest`. Репозиторий и образ
+**публичны — pull не требует ключей и логина**.
+
+Предварительно нужна **запущенная служба расчёта векторов** (эмбеддинги +
+реранк) — [onesmcp-embeddings](https://github.com/grevinden/onesmcp-embeddings);
+её адрес задаётся переменной `PLATFORM_HELP_EMBED_URL` (по умолчанию
+`http://192.168.1.99:60174`), свободного места — ~70 ГБ. Одна команда
+(без клонирования):
 
 ```sh
-echo "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
-docker compose up -d
+docker compose -p platform-help -f <(curl -fsSL https://raw.githubusercontent.com/grevinden/platform-help/main/compose.yaml) up -d
 ```
 
 MCP (streamable HTTP) — `http://localhost:43432/mcp`. Пиннинг версии —

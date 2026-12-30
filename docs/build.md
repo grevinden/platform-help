@@ -142,7 +142,7 @@ docker build -t ghcr.io/grevinden/platform-help:8.3.27.2490 .
 docker compose up -d
 ```
 
-только скачивает готовый образ (логин в ghcr со scope `read:packages`) и
+только скачивает готовый образ (публичный, логин не нужен) и
 поднимает контейнер (`43432 → 8000`). На момент фиксации `latest` указывает на
 `8.3.27.2490-ux25` (digest `sha256:70bdab3c…`, см. раздел ux25 в
 [changelog](changelog.md)); для фиксации версии — пиннинг-тег вместо `latest`.

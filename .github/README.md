@@ -9,12 +9,17 @@ cross-encoder реранк; качество зафиксировано на gol
 
 ## Быстрый старт (прод-развёртывание)
 
-`compose.yaml` разворачивает **готовый образ из ghcr** (без сборки). ghcr
-требует логин токеном со scope `read:packages`:
+Нужны Docker (compose v2) и **запущенная служба расчёта векторов**
+(эмбеддинги + реранк) — [onesmcp-embeddings](https://github.com/grevinden/onesmcp-embeddings),
+устанавливается заранее; её адрес задаётся переменной `PLATFORM_HELP_EMBED_URL`
+(по умолчанию `http://192.168.1.99:60174`). Свободное место на диске — ~70 ГБ:
+compose тянет **готовый образ из ghcr**, на машине ничего не собирается.
+
+Репозиторий и образ **публичны — ключи и логин не нужны**. Одна команда
+(без клонирования репозитория):
 
 ```sh
-echo "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
-docker compose up -d
+docker compose -p platform-help -f <(curl -fsSL https://raw.githubusercontent.com/grevinden/platform-help/main/compose.yaml) up -d
 ```
 
 MCP (streamable HTTP) — `http://localhost:43432/mcp`.
