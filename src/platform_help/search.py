@@ -194,6 +194,45 @@ def _is_junk_name(name: str | None) -> bool:
 # are demoted below ordinary cards and labelled 'picture_library'.
 _PICTURE_LIB_OWNERS = frozenset({"библиотекакартинок", "picturelib"})
 _PICTURE_CONTEXT_RE = re.compile(r"картинк|picture|библиотек")
+# Audit R203 follow-up: the idempotency guard of _annotate_picture_library must
+# key on the two notes THIS method emits, not on any mention of the library —
+# the coverage hint «Покрыть пропущенное слово могут: X@БиблиотекаКартинок»
+# legitimately names the library while the promised enumeration stays missing
+# (contradicting help://schema «перечислены в hint ... по всей returned выдаче»).
+_PICTURE_STRONG_NOTE = "носит только стандартная картинка БиблиотекаКартинок"
+_PICTURE_ENUM_NOTE = "в выдаче — свойства БиблиотекаКартинок"
+# R209/M-1: the honest split variant of the same enumeration note (some
+# requested names did not fit into the limit window).
+_PICTURE_ENUM_WINDOW_NOTE = "Имена картинок из запроса"
+# R210: the partial guidance note for multi-name queries whose enumeration
+# was cancelled by a token without an exact hit (distinct wording from the
+# strong claim «носит только стандартная картинка», so the guards never
+# mistake one for the other).
+_PICTURE_PARTIAL_NOTE = "носят только стандартные картинки"
+
+
+def _picture_content_tokens(query: str | None) -> list[tuple[str, str]]:
+    """(normalized, as-typed) content tokens of a multi-word picture query.
+
+    One shared rule for _pure_picture_enumeration (R203/C) and the R210
+    partial guidance: RU words from four letters minus conceptual stopwords,
+    ASCII words from three minus English stopwords, ё folded to е.
+    """
+    pairs: list[tuple[str, str]] = []
+    for match in re.finditer(r"[A-Za-zА-Яа-я0-9_]+", str(query or "")):
+        tok = match.group(0)
+        norm = tok.lower().replace("ё", "е")
+        if (
+            tok.isascii()
+            and len(tok) >= 3
+            and norm not in _EN_STOPWORDS
+        ) or (
+            not tok.isascii()
+            and len(tok) >= 4
+            and norm not in _CONCEPT_STOPWORDS
+        ):
+            pairs.append((norm, tok))
+    return pairs
 
 
 def _is_picture_lib_row(row: dict[str, Any] | None) -> bool:
@@ -302,8 +341,10 @@ def _row_en_exact_keys(row: dict[str, Any]) -> set[str]:
 # this conservative noun/adjective dictionary; verbs are deliberately absent
 # (generic-verb lifts are handled by _lift_evidence).
 # Common English renderings of 1С type names that are NOT the exact
-# english_name in the corpus. Only used by object() to suggest/resolve a real
-# card (never to invent one); audit R192/N-3 ('TableOfValues' -> ValueTable).
+# english_name in the corpus. Used by object() to resolve a real card and by
+# search()'s zero-hit path to name it in suggestions/query_correction (never
+# to invent one); audit R192/N-3 ('TableOfValues' -> ValueTable), search
+# parity per audit R204/N-1.
 _EN_OBJECT_ALIASES: dict[str, str] = {
     "tableofvalues": "ValueTable",
 }
@@ -1401,6 +1442,16 @@ class Searcher:
         # object()'s template_hint branch.
         self._param_card_names: set[str] | None = None
         self._suggest_cache: dict[tuple[str, int], list[str]] = {}
+        # R203/C: per-query memo for the pure picture-enumeration probe
+        # (corpus immutable per process, so the verdict never changes).
+        # value: (is_pure_enumeration, token identity names, token exact ids)
+        # — audit R205/MAJOR-1
+        self._pure_pic_memo: dict[str, tuple[bool, tuple[str, ...], tuple[str, ...]]] = {}
+        # Audit R206/MAJOR-1: canonical_id -> ALL compact state cards of the
+        # identity, so a search() group can show the same states/changed as
+        # object() even when the corpus hit only one of its states. The corpus
+        # is immutable per process; capped like _suggest_cache.
+        self._identity_states_memo: dict[str, list[dict[str, Any]]] = {}
         # Warm the corpus vocabulary at startup: otherwise the first prose
         # query pays ~0.6 s to build it, which looks like a latency spike.
         try:
@@ -1489,6 +1540,20 @@ class Searcher:
             except Exception as exc:  # pragma: no cover - external service
                 log.warning("warmup embedding attempt %d: %s", attempt + 1, exc)
             time.sleep(1.0)
+        # R203/A2: /encode_colbert is a separate backend route; warming only
+        # encode_hybrid left the first colbert query of a restart paying the
+        # cold inference path. Same best-effort pattern; the return contract
+        # (embedding/rerank keys) is unchanged.
+        if hasattr(self.embed, "encode_colbert"):
+            for attempt in range(3):
+                try:
+                    if self.embed.encode_colbert(
+                        ["разогрев"], batch_size=1, max_length=128
+                    ):
+                        break
+                except Exception as exc:  # pragma: no cover - external service
+                    log.warning("warmup colbert attempt %d: %s", attempt + 1, exc)
+                time.sleep(1.0)
         return done
 
     def start_keepalive(self, interval: float = 15.0) -> None:
@@ -1496,8 +1561,9 @@ class Searcher:
 
         The backend answers in 3-6 ms when warm and stalls to seconds (and to
         our 3 s timeout) after it has cooled; those stalls land on the agent's
-        call as a degraded answer. A tiny best-effort probe every 'interval'
-        seconds keeps the inference path hot and records what the backend
+        call as a degraded answer. A tiny best-effort probe right at startup
+        and then every 'interval' seconds keeps the inference path hot and
+        records what the backend
         actually said in keepalive_state (surfaced by help://stats). Nothing
         here changes ranking or masks degradation: query-time calls are still
         made per request and marked as before.
@@ -1553,11 +1619,18 @@ class Searcher:
 
     def _keepalive_loop(self, interval: float) -> None:
         stop = getattr(self, "_keepalive_stop", None)
-        while stop is not None and not stop.wait(interval):
+        if stop is None:
+            return
+        # R203/A1 (leader F5): the first probe runs BEFORE the first wait, so
+        # keepalive_state exists by the time the first real query arrives after
+        # a restart — previously it appeared only after one full interval.
+        while True:
             try:
                 self._keepalive_probe()
             except Exception as exc:  # pragma: no cover - external service
                 log.debug("keepalive probe failed: %s", exc)
+            if stop.wait(interval):
+                break
 
     def stats(self) -> dict[str, Any]:
         with self._db_lock:
@@ -2003,6 +2076,40 @@ class Searcher:
     # Audit R200/D: score=1.0 is reserved for answers whose top card repeats the
     # requested name; semantic winners are normalized below the ceiling.
     _IDENTITY_CEILING = 0.99
+    # Audit R212/M-1: per-thread nesting of public search passes; only the
+    # outermost one receives the deterministic 1.0 (see _ensure_weak_note).
+    _answer_depth = threading.local()
+
+    @staticmethod
+    def _is_identity_top(row: dict[str, Any], query: str) -> bool:
+        """True when the top card IS the requested name (audit R200/D/R201/N-2).
+
+        Either the answer reached it through a name channel (exact/aka/synonym)
+        or the card's own name repeats a whole token of a short, name-like
+        query: at most two content words, with function words excluded the way
+        the rest of this module counts them (short words and «which/however»
+        stopwords are never content). The long-question homonym stays outside
+        ('выборка из регистра сведений за период' -> 'Период' is not the
+        requested name). Audit R212/M-1: extracted from _cap_semantic_ceiling
+        so the deterministic 1.0 in _ensure_weak_note judges the same rule.
+        """
+        srcs = row.get("sources") or {}
+        if {"exact", "aka", "synonym"} & set(srcs):
+            return True
+        lowered = str(query or "").lower().replace("ё", "е")
+        tokens = set(re.findall(r"[A-Za-zА-Яа-я0-9_]+", lowered))
+        content_words = {
+            tok
+            for tok in tokens
+            if (len(tok) >= 4 and tok not in _CONCEPT_STOPWORDS)
+            or (tok.isascii() and len(tok) >= 3 and tok not in _EN_STOPWORDS)
+        }
+        whole = str(query or "").strip().lower().replace("ё", "е")
+        nm = str(row.get("name") or "").lower().replace("ё", "е")
+        en = str(row.get("english_name") or "").lower().replace("ё", "е")
+        if not nm or nm == whole:
+            return bool(nm) and nm == whole
+        return len(content_words) <= 2 and (nm in tokens or bool(en and en in tokens))
 
     @classmethod
     def _cap_semantic_ceiling(cls, payload: dict[str, Any], query: str) -> dict[str, Any]:
@@ -2010,10 +2117,17 @@ class Searcher:
 
         RRF normalizes the winner of every answer to 1.0, so a purely semantic
         winner ('Книга записей добавить' -> 'Добавление', two of three words
-        uncovered) read as a perfect match. Only an answer whose top card hits
-        the exact/aka/synonym channel or repeats a whole query token may reach
-        the ceiling; other answers are rescaled by ONE factor, so rank order and
-        score order stay identical (no new 'rank_over_score' inversion is born).
+        uncovered) read as a perfect match. Only an answer whose top card is
+        the requested name (Searcher._is_identity_top) may reach the ceiling;
+        other answers are rescaled by ONE factor, so rank order and score order
+        stay identical (no new 'rank_over_score' inversion is born). Audit
+        R212/M-1: the exemption here only skips the rescale; the promised
+        score becomes exactly 1.0 for every identity winner in the finalizer
+        _ensure_weak_note, so 'Массив' (0.968662) and 'Записать' (0.994922)
+        no longer depend on who happened to own the RRF peak. Setting it last
+        (after every score-gated weak branch has judged the honest value) also
+        keeps those gates untouched — arming weak_answer at the cap position
+        used to flip R85 ('get current date' lost its marker).
 
         Audit R201/N-2: repeating ONE token of a longer question is not repeating
         the requested name — 'выборка из регистра сведений за период' answered by
@@ -2026,27 +2140,7 @@ class Searcher:
         rows = payload.get("results") or []
         if not rows:
             return payload
-        lowered = str(query or "").lower().replace("ё", "е")
-        tokens = set(re.findall(r"[A-Za-zА-Яа-я0-9_]+", lowered))
-        content_words = {
-            tok
-            for tok in tokens
-            if (len(tok) >= 4 and tok not in _CONCEPT_STOPWORDS)
-            or (tok.isascii() and len(tok) >= 3 and tok not in _EN_STOPWORDS)
-        }
-        whole = str(query or "").strip().lower().replace("ё", "е")
-
-        def _identity(row: dict[str, Any]) -> bool:
-            srcs = row.get("sources") or {}
-            if {"exact", "aka", "synonym"} & set(srcs):
-                return True
-            nm = str(row.get("name") or "").lower().replace("ё", "е")
-            en = str(row.get("english_name") or "").lower().replace("ё", "е")
-            if not nm or nm == whole:
-                return bool(nm) and nm == whole
-            return len(content_words) <= 2 and (nm in tokens or bool(en and en in tokens))
-
-        if _identity(rows[0]):
+        if Searcher._is_identity_top(rows[0], query):
             return payload
         peak = max((float(row.get("score") or 0.0) for row in rows), default=0.0)
         if peak <= cls._IDENTITY_CEILING:
@@ -2058,6 +2152,184 @@ class Searcher:
             for row in rows
         ]
         return out
+
+    def _pure_picture_enumeration(self, query: str) -> bool:
+        """True when a multi-name query is a pure enumeration of picture names.
+
+        R203/C (leader F3): 'Печать ПечатьСразу Провести ПометитьНаУдаление
+        УдалитьНепосредственно' consists only of exact standard-picture names;
+        with the usual demotion every requested card sinks below the API noise
+        and the picture hint never fires. When EVERY content token has exact
+        hits and ALL those hits are picture-library rows, the query enumerates
+        pictures, so the demotion lifts as in a picture context. A content
+        token WITHOUT an exact hit fails _exact_picture_only and cancels the
+        enumeration (audit R206/minor-1: 'НеПроводить …' has no card, so that
+        query stays an ordinary demoted search). Memoized per query: the
+        corpus is immutable for the process lifetime.
+        """
+        if _picture_context(query):
+            return False
+        memo = getattr(self, "_pure_pic_memo", None)
+        if memo is None:
+            memo = self._pure_pic_memo = {}
+        key = str(query or "")
+        if key not in memo:
+            content = [norm for norm, _t in _picture_content_tokens(key)]
+            pure = len(content) >= 2 and all(
+                self._exact_picture_only(tok) for tok in content
+            )
+            # Audit R205/MAJOR-1: the same classification also names the token
+            # identities (card names equal to the tokens, in query order) so
+            # the head tier and the hint enumeration can list a requested
+            # picture even when rerank pushed it outside the window.
+            names: list[str] = []
+            ids: list[str] = []
+            if pure:
+                for tok in content:
+                    for cid in self._exact(tok):
+                        if cid not in ids:
+                            ids.append(cid)
+                    for row in self._load_cards(self._exact(tok)).values():
+                        nm = str(row.get("name") or "").strip()
+                        if (
+                            nm
+                            and nm.lower().replace("ё", "е") == tok
+                            and nm not in names
+                        ):
+                            names.append(nm)
+            memo[key] = (pure, tuple(names), tuple(ids))
+        pure = memo[key][0]
+        return pure
+
+    def _pure_picture_token_names(self, query: str) -> tuple[str, ...]:
+        """Card names behind a pure picture enumeration, in query order.
+
+        Empty unless _pure_picture_enumeration() is True for the query; the
+        result rides on the same memo (audit R205/MAJOR-1).
+        """
+        return self._pure_picture_class(query)[1]
+
+    def _pure_picture_token_ids(self, query: str) -> tuple[str, ...]:
+        """Exact-hit card ids behind a pure picture enumeration (audit R205)."""
+        return self._pure_picture_class(query)[2]
+
+    def _pure_picture_class(self, query: str) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+        if _picture_context(query):
+            return (False, (), ())
+        memo = getattr(self, "_pure_pic_memo", None)
+        key = str(query or "")
+        if memo is None or key not in memo:
+            self._pure_picture_enumeration(query)
+            memo = self._pure_pic_memo
+        return memo[key]
+
+    def _exact_picture_only(self, token: str) -> bool:
+        """True when the token has exact hits and every hit is a picture card."""
+        ids = self._exact(token)
+        # 40 is the _exact() cap: a truncated candidate list could hide a
+        # non-picture hit behind it, so a capped token is never "pure".
+        if not ids or len(ids) >= 40:
+            return False
+        cards = self._load_cards(ids)
+        return len(cards) == len(ids) and all(
+            _is_picture_lib_row(row) for row in cards.values()
+        )
+
+    def _picture_only_tokens(
+        self, query: str
+    ) -> tuple[tuple[str, ...], tuple[str, ...], int]:
+        """Per-token picture view of a multi-name query (audit R210).
+
+        _pure_picture_enumeration cancels on the FIRST token without an
+        exact hit, so 'НеПроводить ПометитьНаУдаление …' demotes every
+        picture and the answer never says that three of the requested names
+        are picture-only. This view keeps the same per-token criterion as
+        _exact_picture_only and the shared content rule, and returns
+        (card names behind picture-only tokens, in query order; as-typed
+        forms of zero-hit tokens; total content tokens). A token with
+        exact hits that are not all pictures is a real term and lands in
+        neither list; a capped (>=40) token proves nothing and is skipped.
+        Memoized — the corpus is immutable for the process lifetime.
+        """
+        if _picture_context(query):
+            return ((), (), 0)
+        memo = getattr(self, "_pic_partial_memo", None)
+        if memo is None:
+            memo = self._pic_partial_memo = {}
+        key = str(query or "")
+        if key not in memo:
+            content = _picture_content_tokens(key)
+            names: list[str] = []
+            unknown: list[str] = []
+            for norm, typed in content:
+                ids = self._exact(norm)
+                if not ids:
+                    unknown.append(typed)
+                    continue
+                # 40 is the _exact() cap — never judge a truncated hit list.
+                if len(ids) >= 40:
+                    continue
+                cards = self._load_cards(ids)
+                if len(cards) != len(ids) or not all(
+                    _is_picture_lib_row(row) for row in cards.values()
+                ):
+                    continue
+                nm = next(
+                    (
+                        str(row.get("name") or "").strip()
+                        for row in cards.values()
+                        if str(row.get("name") or "").strip().lower().replace("ё", "е")
+                        == norm
+                    ),
+                    str(next(iter(cards.values())).get("name") or "").strip() or norm,
+                )
+                if nm and nm not in names:
+                    names.append(nm)
+            memo[key] = (tuple(names), tuple(unknown), len(content))
+        return memo[key]
+
+    def _annotate_format_mask(
+        self, payload: dict[str, Any], query: str
+    ) -> dict[str, Any]:
+        """Name a pure date/time format mask as the reason for a weak answer.
+
+        R202/N-3 blanks format masks out of the shape scan so 'дд.мм.гггг
+        формат' reads as a term request; that also hid mask-only misses
+        ('yyyy-mm-dd', 'dd.mm.yyyy', bare 'дд.мм.гггг') behind a generic
+        zero/no-coverage note (audit R208/M-1). When EVERY content token of
+        the query is a format mask, the request is domain text that the
+        reference corpus cannot answer: carry the standard weak trio
+        (weak/low_confidence/confidence_signals) plus an explicit note —
+        deliberately WITHOUT the gibberish label, because a mask is not
+        keyboard noise (R202 contract). Mixed mask+term queries keep the
+        R202/N-3 behaviour (no marker from this branch). Idempotent: the
+        payload may be replayed from the wrapper caches.
+        """
+        q = str(query or "").lower().replace("ё", "е")
+        stripped = _strip_format_masks(q)
+        if stripped == q or re.search(r"[A-Za-zА-Яа-я0-9_]", stripped):
+            return payload  # no mask at all, or a real term survived the blank
+        note = (
+            "Запрос — маска формата даты/времени ('" + str(query).strip()
+            + "'), а не термин справки 1С: карточек с таким именем нет и "
+            "быть не может. Уточните запрос термином 1С (например 'Формат', "
+            "'ФорматПредставленияДаты', 'ТекущаяДата') — маска не помечается "
+            "как gibberish, потому что это не шумовой набор."
+        )
+        payload = dict(payload)
+        signals = list(payload.get("confidence_signals") or [])
+        if "format_mask" not in signals:
+            signals.append("format_mask")
+        payload["confidence_signals"] = signals
+        payload["weak"] = True
+        payload["low_confidence"] = True
+        old_note = str(payload.get("weak_note") or "").strip()
+        if note not in old_note:
+            payload["weak_note"] = (note + " " + old_note).strip()
+        hint = str(payload.get("hint") or "")
+        if note not in hint:
+            payload["hint"] = (hint + " " + note).strip()
+        return payload
 
     def _annotate_picture_library(
         self, payload: dict[str, Any], query: str
@@ -2073,7 +2345,14 @@ class Searcher:
         if _picture_context(query):
             return payload
         hint = str(payload.get("hint") or "")
-        if "БиблиотекаКартинок" in hint:
+        # R203 follow-up: skip only when THIS note (strong claim or the
+        # enumeration) is already present — other hints may name the library.
+        if (
+            _PICTURE_STRONG_NOTE in hint
+            or _PICTURE_ENUM_NOTE in hint
+            or _PICTURE_ENUM_WINDOW_NOTE in hint
+            or _PICTURE_PARTIAL_NOTE in hint
+        ):
             return payload
 
         def _twins(names_ru: list[str]) -> str:
@@ -2101,6 +2380,21 @@ class Searcher:
             nm = str(group.get("name") or "").strip()
             if nm and nm not in visible:
                 visible.append(nm)
+        # R209/M-1: the names physically present in the answer, before the
+        # requested ones are prepended — the split wording needs this set.
+        _rows_pic = list(visible)
+        # Audit R205/MAJOR-1b: in a pure picture enumeration the hint must name
+        # every requested token even when its card sits outside the returned
+        # window (rerank pushed 'Печать' to rank 49 at limit=50 and off the
+        # answer at limit=10). Requested identities lead the list, the rest of
+        # the visible picture names follow; the «и ещё N» counter then covers
+        # the union.
+        requested = self._pure_picture_token_names(query)
+        if requested:
+            seen_norm = {nm.lower().replace("ё", "е") for nm in requested}
+            visible = list(requested) + [
+                nm for nm in visible if nm.lower().replace("ё", "е") not in seen_norm
+            ]
         # Audit R201/N-1: whether the REQUESTED name is picture-only is a property
         # of the query, not of the visible window. 'Печать' at limit<=20 showed a
         # different picture ('ПечатьСразу'), took the generic branch and never
@@ -2117,6 +2411,8 @@ class Searcher:
             nm = str(row.get("name") or "").strip()
             if nm and nm not in names_ru:
                 names_ru.append(nm)
+        strong_claim = False
+        note = ""
         if pics and names_ru and len(pics) == len(loaded):
             # Audit R200/A (fb-8d2f6de16d53): the requested name exists ONLY as a
             # picture name — demotion then hides it, and the caller would read a
@@ -2152,22 +2448,135 @@ class Searcher:
             ) + _twins(names_ru)
             extra = [nm for nm in visible if nm not in names_ru]
             if extra:
+                # R203/B1 (leader F4): silent truncation read as "these are all";
+                # name the first three and count the rest.
                 note += (
                     " В выдаче есть и другие имена картинок: "
                     + ", ".join(extra[:3])
+                    + (f" (и ещё {len(extra) - 3})" if len(extra) > 3 else "")
                     + " (помечены picture_library=true)."
                 )
+            strong_claim = True
         elif visible:
-            note = (
-                "Имена " + ", ".join(visible[:3]) + " в выдаче — свойства "
-                "БиблиотекаКартинок (имена стандартных картинок, тип Картинка), "
-                "а не члены API; такие карточки помечены picture_library=true."
-            ) + _twins(visible)
-        else:
+            # R203/B2: same counter as the exact branch — beyond three names
+            # the hint says how many more picture names the answer carries.
+            # R205/MAJOR-1b: names the query itself requested are always
+            # spelled out (they are the subject of the answer); the three-name
+            # cap and the «и ещё N» counter cover the remaining extras.
+            # R209/M-1: a requested name that the answer window could not
+            # carry (limit < number of requested names — head priority still
+            # loses to a smaller limit) must not be claimed «в выдаче». The
+            # note then splits into the query list, the window contents and
+            # the names that did not fit; when every requested name is
+            # visible the classic wording is kept unchanged.
+            def _n(s: str) -> str:
+                return str(s).lower().replace("ё", "е")
+
+            _req_norms = {_n(nm) for nm in requested}
+            _off = [nm for nm in requested if _n(nm) not in {_n(x) for x in _rows_pic}]
+            if requested and _off:
+                _req_rows = [nm for nm in _rows_pic if _n(nm) in _req_norms]
+                _extra_rows = [nm for nm in _rows_pic if _n(nm) not in _req_norms]
+                note = (
+                    "Имена картинок из запроса: " + ", ".join(requested)
+                    + "; в выдаче при limit=" + str(len(rows)) + ": "
+                    + ", ".join(_req_rows + _extra_rows[:3])
+                    + (
+                        f" и ещё {len(_extra_rows) - 3}"
+                        if len(_extra_rows) > 3
+                        else ""
+                    )
+                    + "; не поместились в окно limit: " + ", ".join(_off)
+                    + ". Это свойства БиблиотекаКартинок (имена стандартных "
+                    "картинок, тип Картинка), а не члены API; такие карточки "
+                    "помечены picture_library=true."
+                ) + _twins(visible)
+            else:
+                _named = visible[: max(3, len(requested))]
+                note = (
+                    "Имена " + ", ".join(_named)
+                    + (f" и ещё {len(visible) - len(_named)}" if len(visible) > len(_named) else "")
+                    + " в выдаче — свойства "
+                    "БиблиотекаКартинок (имена стандартных картинок, тип Картинка), "
+                    "а не члены API; такие карточки помечены picture_library=true."
+                ) + _twins(visible)
+        if not strong_claim and not requested:
+            # Audit R210: the enumeration is cancelled as soon as ONE content
+            # token has no exact hit, and the whole-query exact branch only
+            # owns the full typed name — so a multi-name query mixing real
+            # picture names with an unknown ('НеПроводить …') or an API term
+            # ('Печать Записать') used to answer with silence about the
+            # picture-only part. Name the recognized picture-only tokens with
+            # a copyable object() path and flag the zero-hit tokens; ranking
+            # and demotion stay exactly as before. Skipped when the strong
+            # claim or the pure enumeration already spelled things out.
+            _pn, _unk, _tot = self._picture_only_tokens(query)
+            if _pn and _tot >= 2:
+                note = (note + " " if note else "") + (
+                    "Имена " + ", ".join(_pn) + " из запроса носят только "
+                    "стандартные картинки БиблиотекаКартинок (не члены API): "
+                    + ", ".join(
+                        f"object('БиблиотекаКартинок.{nm}')" for nm in _pn[:3]
+                    )
+                    + "."
+                    + (
+                        " Нераспознанные токены запроса: " + ", ".join(_unk) + "."
+                        if _unk
+                        else ""
+                    )
+                )
+        if not note:
             return payload
         out = dict(payload)
         out["hint"] = (hint + " " + note).strip()
         return out
+
+    @staticmethod
+    def _keyword_coverage_weak_rule(
+        payload: dict[str, Any], signals: list[str]
+    ) -> None:
+        """Rule (2) on the keyword-coverage promotion (audit R211/M-1).
+
+        concept_promoted reason='query_keyword_coverage' says «это не точное
+        имя», but its CamelCase parts made exact_name_hit true through
+        _name_in_query, so the documented weak_answer rule (2) — partial
+        coverage with score < 0.90 — silently never fired on that branch
+        (repro 'output сообщение пользователю' -> СообщениеПользователю
+        0.850, uncovered 'output', no markers). Mark only here: complete
+        coverage, score >= 0.90, corrected answers, an already-armed
+        low_confidence and rank1 with an exact/aka channel keep their
+        exemptions. Ranking untouched.
+        """
+        cp = payload.get("concept_promoted") or {}
+        top = (payload.get("results") or [{}])[0]
+        if not (
+            cp.get("reason") == "query_keyword_coverage"
+            and payload.get("results")
+            and not payload.get("low_confidence")
+            and not payload.get("query_correction")
+            and payload.get("uncovered_query_words")
+            and float(top.get("score") or 0.0) < 0.90
+            and not ({"exact", "aka"} & set(top.get("sources") or {}))
+        ):
+            return
+        payload["weak"] = True
+        payload["low_confidence"] = True
+        if "weak_answer" not in signals:
+            signals.append("weak_answer")
+        payload["confidence_signals"] = sorted(set(signals or ["weak_answer"]))
+        payload["weak_note"] = (
+            "Низкая уверенность: карточка «" + str(cp.get("name"))
+            + "» поднята по совпадению ключевых слов запроса (это не точное "
+            "имя), её score "
+            + f"{float(top.get('score') or 0.0):.2f}"
+            + " < 0.90 и слова ("
+            + ", ".join(payload["uncovered_query_words"][:4])
+            + ") остались непокрыты — частичное покрытие при непройденном "
+            "пороге; проверьте альтернативы через object()/search()."
+        )
+        payload["hint"] = (
+            str(payload.get("hint") or "") + " " + payload["weak_note"]
+        ).strip()
 
     @staticmethod
     def _ensure_weak_note(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2178,6 +2587,38 @@ class Searcher:
         _correction_cache with weak=true and no explanation. Enforce the
         invariant on both fresh and cached exits.
         """
+        # Audit R211/M-2: the documented contract of partial_coverage_note is
+        # "score>=0.90 with uncovered words and NO low_confidence"
+        # (help://schema covered_query_words section). Weak branches that arm
+        # low_confidence AFTER _promote_concept_cover emitted the note
+        # (R193/N-2 rank-token, R168 abbreviations) used to leave the pair
+        # coexisting; the weak answer explains itself via weak_note and
+        # uncovered_query_words stays machine-readable, so the note is dropped
+        # on every fresh and cached exit (behavior moved to the documented
+        # rule — the minimal reconciliation).
+        if payload.get("low_confidence") and payload.get("partial_coverage_note"):
+            payload = dict(payload)
+            payload.pop("partial_coverage_note", None)
+        # Audit R212/M-1: score=1.0 must mean 'the top card IS the requested
+        # name' DETERMINISTICALLY. The cap only exempts such winners from the
+        # 0.99 rescale, so the shown value still depended on who owned the RRF
+        # peak: 'Массив' read 0.968662 and 'Записать' 0.994922 while 'Добавить'
+        # read 1.0. Grant the promised 1.0 here — the last stage every fresh
+        # and cached answer passes through — so all score-gated weak branches
+        # (R85 partial prose, R125/3, R211 keyword coverage) keep judging the
+        # honest pre-cap value. rank1 becomes the window maximum, so no
+        # rank<->score inversion is born (_mark_rank_over_score uses strict
+        # '<' and ran on the same window moments earlier).
+        _rows212 = payload.get("results") or []
+        if (
+            _rows212
+            and "score" in _rows212[0]
+            and float(_rows212[0].get("score") or 0.0) != 1.0
+            and getattr(Searcher._answer_depth, "value", 0) <= 1
+            and Searcher._is_identity_top(_rows212[0], str(payload.get("query") or ""))
+        ):
+            payload = dict(payload)
+            payload["results"] = [dict(_rows212[0], score=1.0)] + list(_rows212[1:])
         if not payload.get("weak") or payload.get("weak_note"):
             return payload
         out = dict(payload)
@@ -2471,6 +2912,82 @@ class Searcher:
             out[plain["id"]] = plain
         return out
 
+    def _compact_state(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Compact state view of one card — the shape search() rows emit.
+
+        Audit R206/MAJOR-1: factored out of _group() so the identity-enrichment
+        (which loads state cards object()/_history() would see) appends byte-
+        equal entries; detail is available via object() by exact name.
+
+        Compact states: omit empty fields and shorten prose. Five search
+        results used to carry ~7 KB of mostly empty/duplicate state data
+        (audit finding).
+        """
+        state = {
+            "versions": row.get("versions") or [row.get("version")],
+            "id": row["id"],
+            # Audit R203/N-2: a parameterized-owner member card is stored
+            # under the literal placeholder name '<Имя' (a junk name kept
+            # out of the exact maps); its real name is the head of syntax.
+            # The group was already restored via _display_member (R139/N-1)
+            # while states[] still surfaced '<Имя'. _display_member is a
+            # no-op for every ordinary name, so normal states are byte-equal.
+            "name": _display_member(row)["name"],
+        }
+        for field in ("aka", "syntax", "min_version", "contexts", "returns", "params"):
+            value = row.get(field)
+            if value in (None, "", [], {}):
+                continue
+            state[field] = _dedup_params(value) if field == "params" else value
+        description = _cut(row.get("description"), 200)
+        if description:
+            state["description"] = description
+        # Same honesty marker as object(): a fully blank state is a gap in
+        # the corpus, not an object fact (audit R61 / fb-f98f89bde1c2).
+        blank_fields = self._empty_state_fields(row)
+        if blank_fields:
+            state["missing_content_fields"] = blank_fields
+        return state
+
+    def _identity_states_batch(
+        self, canonical_ids: list[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Every state card of each identity, in _compact_state() shape.
+
+        object() builds states/changed from the FULL timeline (_history:
+        all card rows of the canonical_id), while a search() group only saw
+        the states that came back as hits — so states[]/changed could
+        contradict the row's own covered_versions (audit R206/MAJOR-1:
+        'Очистить' k94e8bb274e9bee0d showed states=[[8.3.10]]/changed=false
+        in search() but [[8.3.10]]+[[8.3.18,8.3.27]]/true via object()).
+        One batched SELECT per search() call for all pending ids, memoized
+        per process (the corpus is immutable); failures stay uncached.
+        """
+        memo = self._identity_states_memo
+        missing = [cid for cid in canonical_ids if cid not in memo]
+        if missing:
+            try:
+                rows = self._execute(
+                    f"SELECT {CARD_FIELDS} FROM card"
+                    " WHERE canonical_id IN $cids ORDER BY canonical_id, version",
+                    {"cids": missing},
+                )
+            except Exception as exc:  # pragma: no cover - store failure
+                log.debug("identity states enrich: %s", exc)
+                return {}
+            fetched: dict[str, list[dict[str, Any]]] = {cid: [] for cid in missing}
+            for row in rows[0] if rows else []:
+                plain = _plain(row)
+                cid = str(plain.get("canonical_id") or "")
+                if cid in fetched:
+                    fetched[cid].append(self._compact_state(plain))
+            for cid, states in fetched.items():
+                states.sort(key=lambda st: _version_key((st.get("versions") or [""])[0]))
+                if len(memo) >= 4096:
+                    memo.clear()
+                memo[cid] = states
+        return {cid: memo.get(cid, []) for cid in canonical_ids}
+
     def _group(self, hits: list[Hit]) -> list[dict[str, Any]]:
         rows = self._load_cards([hit.id for hit in hits])
         groups: dict[str, dict[str, Any]] = {}
@@ -2517,27 +3034,7 @@ class Searcher:
             for version in (row.get("versions") or [row.get("version")]):
                 if version and version not in group["versions"]:
                     group["versions"].append(version)
-            # Compact states: omit empty fields and shorten prose. Five search
-            # results used to carry ~7 KB of mostly empty/duplicate state data
-            # (audit finding); detail is available via object() by exact name.
-            state = {
-                "versions": row.get("versions") or [row.get("version")],
-                "id": row["id"],
-                "name": row["name"],
-            }
-            for field in ("aka", "syntax", "min_version", "contexts", "returns", "params"):
-                value = row.get(field)
-                if value in (None, "", [], {}):
-                    continue
-                state[field] = _dedup_params(value) if field == "params" else value
-            description = _cut(row.get("description"), 200)
-            if description:
-                state["description"] = description
-            # Same honesty marker as object(): a fully blank state is a gap in
-            # the corpus, not an object fact (audit R61 / fb-f98f89bde1c2).
-            blank_fields = self._empty_state_fields(row)
-            if blank_fields:
-                state["missing_content_fields"] = blank_fields
+            state = self._compact_state(row)
             if any(existing.get("id") == state["id"] for existing in group["states"]):
                 continue
             # One definition of "changed" for search and object: the same
@@ -2626,6 +3123,7 @@ class Searcher:
                     for v in (vals if isinstance(vals, list) else [vals]):
                         if v and v not in bucket:
                             bucket.append(v)
+                pending: list[tuple[dict[str, Any], str]] = []
                 for group in result:
                     cid = str(group.get("canonical_id") or "")
                     covered = by_cid.get(cid)
@@ -2634,6 +3132,34 @@ class Searcher:
                         group["covered_versions"] = covered
                         # Keep item.versions as union coverage (not just seen states).
                         group["versions"] = list(covered)
+                        seen = {
+                            v
+                            for st in group["states"]
+                            for v in (st.get("versions") or [])
+                        }
+                        if set(covered) - seen:
+                            pending.append((group, cid))
+                if pending:
+                    # Audit R206/MAJOR-1: states[]/changed must not contradict
+                    # the group's own covered_versions. Add the identity's
+                    # other state cards (the same rows object()/_history()
+                    # uses) and let changed reflect the full identity, so a
+                    # row hit on one state no longer reports changed=false
+                    # while object() reports true.
+                    full = self._identity_states_batch([cid for _, cid in pending])
+                    for group, cid in pending:
+                        entries = full.get(cid) or []
+                        if not entries:
+                            continue
+                        have = {st.get("id") for st in group["states"]}
+                        group["states"].extend(
+                            st for st in entries if st.get("id") not in have
+                        )
+                        group["states"].sort(
+                            key=lambda st: _version_key((st.get("versions") or [""])[0])
+                        )
+                        if len(entries) > 1:
+                            group["changed"] = True
             except Exception as exc:
                 log.debug("version coverage enrich: %s", exc)
         # Same broken-stitch marker as object(), batched over shown groups only
@@ -2836,6 +3362,63 @@ class Searcher:
                         continue
                     return v
         return ""
+
+    @staticmethod
+    def _owner_name_words(row: dict[str, Any]) -> list[str]:
+        """Words of rank1's owner names (lowercased, CamelCase split apart).
+
+        'Табличная часть', 'ТабличнаяЧасть' and 'TablePart' all yield their
+        individual words — _owner_hay() lowercases and concatenates, so the
+        word split must happen on the raw values (audit R211/M-3).
+        """
+        words: list[str] = []
+        for key in ("type_name", "owner", "type_english"):
+            raw = str(row.get(key) or "")
+            for part in re.findall(
+                r"[A-ZА-ЯЁ][a-zа-яё0-9]+|[A-Z]+(?![a-z])|[a-zа-яё0-9]+", raw
+            ):
+                w = part.lower().replace("ё", "е")
+                if len(w) >= 4 and w not in words:
+                    words.append(w)
+        return words
+
+    @staticmethod
+    def _owner_atomic_extra(
+        words: list[str], covered: list[str], row: dict[str, Any]
+    ) -> list[str]:
+        """Owner-name coverage is atomic (audit R211/M-3).
+
+        'как обойти все строки табличной части документа' answered by
+        Очистить@Табличная часть: 'табличной' matched an owner word while its
+        twin 'части' did not (stem 'част' is under the 5-char floor of
+        _stem_covers), so uncovered split one owner phrase apart. When ANY
+        covered query word is a word-form of an owner-name word, EVERY query
+        word that is a word-form of an owner-name word counts as covered —
+        the owner segment is credited together or not at all. Other query
+        words ('обойти', 'документа') stay judged by the ordinary rules.
+        """
+        owner_words = Searcher._owner_name_words(row)
+        if not owner_words:
+            return []
+
+        def _is_owner_form(word: str) -> bool:
+            word_stems = set(Searcher._word_stems(word))
+            return any(
+                word == ow
+                or word in ow
+                or ow in word
+                or word_stems & set(Searcher._word_stems(ow))
+                or (
+                    abs(len(word) - len(ow)) <= 2
+                    and difflib.SequenceMatcher(None, word, ow).ratio() >= 0.8
+                )
+                for ow in owner_words
+            )
+
+        cov = set(covered)
+        if not any(w in cov and _is_owner_form(w) for w in words):
+            return []
+        return [w for w in words if w not in cov and _is_owner_form(w)]
 
     @classmethod
     def _word_stems(cls, word: str) -> list[str]:
@@ -3305,13 +3888,27 @@ class Searcher:
         # space): the owner segment is covered by rank1's owner, so
         # partial_coverage_note must not call it missed.
         hay += " " + Searcher._owner_hay(first, original_query, words)
-        covered = [
-            w for w in words
-            if w == name_l
-            or w == en_l
-            or w in hay
-            or Searcher._stem_covers(w, hay)
-        ]
+        # Audit R212/M-2: same english_substr rule as _covers_row — on a row
+        # reached through that channel, a glued English-name substring is not
+        # coverage (the full English name still is).
+        _es_first = "english_substr" in (first.get("sources") or {})
+        _hay_noen_f = name_l + " " + Searcher._owner_hay(first, original_query, words)
+
+        def _covered_w(w: str) -> bool:
+            if not (w == name_l or w == en_l or w in hay or Searcher._stem_covers(w, hay)):
+                return False
+            if (
+                _es_first
+                and w.isascii()
+                and w != en_l
+                and not (w in _hay_noen_f or Searcher._stem_covers(w, _hay_noen_f))
+            ):
+                return False
+            return True
+
+        covered = [w for w in words if _covered_w(w)]
+        # R211/M-3: the owner phrase is credited atomically here too.
+        covered += Searcher._owner_atomic_extra(words, covered, first)
         payload["covered_query_words"] = covered
         payload["uncovered_query_words"] = [w for w in words if w not in covered]
         payload.pop("partial_coverage_note", None)
@@ -3470,6 +4067,17 @@ class Searcher:
             and _anchor_l in _qtoks_pre
             and len(prose_words) >= 3
             and float(first_row.get("score") or 0.0) < 0.95
+            # Audit R207/M-1: a pure enumeration of БиблиотекаКартинок names
+            # is not prose — every content token IS a requested card, so a
+            # rank1 carrying the exact token name answers part of the query
+            # directly (the documented enumeration rights). Without this the
+            # same query lost the exemption only when rerank pulled the score
+            # under 0.95 (limit=50: rank1 'ПометитьНаУдаление' 0.886 ->
+            # weak_answer, while limit 5/10/30 scored 1.0 and stayed clean),
+            # contradicting the documented unconditional rule. Genuine prose
+            # ('сохранить картинку в файл png') keeps the literal-anchor
+            # probe and its partial marker.
+            and not self._pure_picture_enumeration(query or "")
         )
         # High-scoring Russian prose with near-zero lexical overlap is another
         # overconfidence zone ('найти элемент справочника по строке' -> 0.951794
@@ -3493,6 +4101,18 @@ class Searcher:
             # through a space): the owner segment is covered by rank1's
             # owner/type, not an uncovered query word.
             hay += " " + self._owner_hay(row, query, prose_words)
+            # Audit R212/M-2: coverage bought through the english_substr
+            # channel is not lexical coverage. 'message box' -> rank1 via
+            # english_substr credited 'message'/'box' as covered from the
+            # glued 'showmessagebox', contradicting the documented rule that
+            # a substring-matched query word "не считается покрытым"
+            # (audit R140/L-3) — the bare-token branch (R123/M-1) already
+            # ruled 'messagebox' uncovered. When THIS row carries the
+            # english_substr channel, an ASCII word counts only if it is
+            # covered without that glued English name (equal name, Russian
+            # name/owner text).
+            _es_row = "english_substr" in (row.get("sources") or {})
+            _hay_noen = name_l + " " + self._owner_hay(row, query, prose_words)
             # R123/M-1: a bare CamelCase compound must match the FULL name (or
             # a 1-2 char typo of it), never a shared stem/prefix: 'НайтиПоИмени'
             # vs 'НайтиПоНаименованию', 'НайтиПоСсылкам' vs 'НайтиПоСсылке',
@@ -3513,7 +4133,18 @@ class Searcher:
                     or self._stem_covers(word, hay)
                     or any(ns in word for ns in name_stems)
                 ):
+                    if (
+                        _es_row
+                        and word.isascii()
+                        and word != en_l
+                        and not (
+                            word in _hay_noen
+                            or self._stem_covers(word, _hay_noen)
+                        )
+                    ):
+                        continue
                     covered.append(word)
+            covered += Searcher._owner_atomic_extra(prose_words, covered, row)
             return covered
 
         def _covers(name_l: str) -> list[str]:
@@ -4326,6 +4957,42 @@ class Searcher:
                         (self._similar(query, sn) for sn in sugg), default=0.0
                     ) < 0.5
             if need_miss:
+                # Audit R204/N-1 (fb-e7b926baffe6): object() has resolved the
+                # documented English alias ('TableOfValues') through
+                # _EN_OBJECT_ALIASES since R192/N-3, but this zero-hit path
+                # ignored the table and named a semantic suggestion
+                # ('ВсеЗначения') instead of the identity. Parity fix: consult
+                # the same table right before the miss is returned — never
+                # inventing a card (the target must resolve), touching neither
+                # ranking nor the honest junk/gibberish branches above.
+                _en_alias_key = str(query).strip().lower()
+                if _en_alias_key in _EN_OBJECT_ALIASES:
+                    _alias_target = _EN_OBJECT_ALIASES[_en_alias_key]
+                    _alias_rows = self._find_object(_alias_target, version=version)
+                    if _alias_rows:
+                        _canonical = str(_alias_rows[0].get("name") or _alias_target)
+                        _alias_note = (
+                            f"Английское обращение '{query}' не является точным "
+                            f"именем карточки; ближайшее точное имя — '{_canonical}' "
+                            f"(английское имя '{_alias_target}'); повторите search() "
+                            "или object() с этим именем."
+                        )
+                        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+                        return self._remember_miss(miss_key, {
+                            "query": query, "results": [], "suggestions": [_canonical],
+                            "versions": [version] if version else self.versions,
+                            "available_versions": self.versions,
+                            "low_confidence": True,
+                            "confidence_signals": ["weak_answer"],
+                            "query_correction": {
+                                "from": query,
+                                "to": _canonical,
+                                "note": _alias_note,
+                            },
+                            "hint": _alias_note,
+                            "took_ms": {"embedding": 0.0, "collect": 0.0, "rerank": 0.0, "suggest": sugg_ms, "overhead": round(max(0.0, total_ms - sugg_ms), 1), "total": total_ms},
+                            "rerank_applied": False,
+                        })
                 _id_hint = self._id_query_hint(query)
                 if _id_hint:
                     total_ms = round((time.perf_counter() - t_start) * 1000, 1)
@@ -4931,6 +5598,20 @@ class Searcher:
                 return self._cache_hit(cached, t_start, query)
         t_collect = time.perf_counter()
         hits, vectors = self._collect(query, version=version, force_lexical=force_lexical)
+        # Audit R205/MAJOR-1a: in a pure picture enumeration every requested
+        # name is an exact-map hit of one content token — exactly what a
+        # single-name query gets through the exact channel. A 4-token phrase
+        # dilutes BM25/trigram profiles, so those cards can fall out of the
+        # per-channel caps before ranking ever sees them ('Печать' vanished
+        # from all 50 rows). Re-inject them as genuine rank-0 exact-channel
+        # candidates; the head tier then pins them like dotted_exact.
+        for _pic_id in self._pure_picture_token_ids(query):
+            _pic_hit = hits.setdefault(_pic_id, Hit(_pic_id))
+            _pic_hit.sources = _pic_hit.sources or {}
+            if "exact" not in _pic_hit.sources:
+                _pic_w = WEIGHTS["exact"] / RRF_K
+                _pic_hit.sources["exact"] = _pic_w
+                _pic_hit.score += _pic_w
         # Embedding is a nested phase of `_collect`; report it once, in the
         # `embedding` field, and keep the other phases additive to `total`.
         collect_ms = round(
@@ -5134,6 +5815,19 @@ class Searcher:
         # Audit R200/A: picture-library cards are demoted unless the query
         # itself talks about pictures/libraries.
         pic_ctx = _picture_context(query)
+        # R203/C2 (leader F3): a multi-word query made ONLY of exact picture
+        # names enumerates those pictures; unlike pic_ctx it does not switch
+        # off the annotation — the enumeration and the strong hint keep working.
+        pic_list_ctx = not pic_ctx and not bare and self._pure_picture_enumeration(query)
+        # Audit R205/MAJOR-1a: in a pure picture enumeration the cross-encoder
+        # can drown the very names the query asked for ('Печать' fell out of 50
+        # rows of 'Печать ПечатьСразу Провести ПометитьНаУдаление'). A picture
+        # row whose name IS a content token of the query is an identity hit —
+        # it joins the pinned head tier like dotted_exact/full_name_exact.
+        _pic_tok_norm = (
+            {n.lower().replace("ё", "е") for n in self._pure_picture_token_names(query)}
+            if pic_list_ctx else frozenset()
+        )
         # R106/F1: 'Новый <Тип>' is an explicit constructor request; the
         # matching constructor card must lead even on partial rerank.
         ctor_match = re.fullmatch(r"новый\s+([a-zа-яё0-9_]+)", ql) if not bare else None
@@ -5353,7 +6047,8 @@ class Searcher:
             )
             junk = _is_junk_name(name)
             # Audit R200/A: standard picture names never lead a non-picture query.
-            pic_demote = _is_picture_lib_row(row) and not pic_ctx
+            # R203/C3: except when the query itself enumerates them (F3).
+            pic_demote = _is_picture_lib_row(row) and not pic_ctx and not pic_list_ctx
             # Audit R200/B: a multi-word query that IS a full card name
             # ('ОбъектМетаданных: РегистрНакопления') names one object; the
             # cross-encoder never scores that card when hundreds of its own
@@ -5361,7 +6056,10 @@ class Searcher:
             # a rerank value it never got.
             full_name_exact = bool(exact and " " in (query or "").strip())
             head = (
-                -1 if (dotted_exact or full_name_exact) and not junk and not pic_demote
+                -1 if (
+                    dotted_exact or full_name_exact
+                    or (pic_list_ctx and nl and nl in _pic_tok_norm)
+                ) and not junk and not pic_demote
                 else 2 if pic_demote
                 else 1 if junk
                 else 0
@@ -5835,6 +6533,33 @@ class Searcher:
                     f"{what.capitalize()} недоступен или отвечает слишком долго: "
                     f"{how}. Это честная деградация, а не отказ сервиса."
                 )
+            # R203/A3: right after a restart/idle the same degraded answer
+            # usually means "backend is cold", not "backend is broken". The
+            # keepalive probe knows what the backend actually said; when it
+            # cannot vouch for the failing channel (no state yet, or *_ok=false),
+            # tell the caller to retry in a few seconds. The budget/lexical
+            # notes describe non-backend causes and stay untouched.
+            _budget_note = (
+                "request_budget_exhausted" in (rerank_error or "").lower()
+                or "request_budget_exhausted" in _vec_err.lower()
+            )
+            if (
+                set(degraded) & {"rerank", "rerank_partial", "embedding"}
+                and "requested_lexical_only" not in degraded
+                and not _budget_note
+            ):
+                _keep = getattr(self, "keepalive_state", None)
+                _rel = []
+                if "embedding" in degraded:
+                    _rel += ["embedding_ok", "colbert_ok"]
+                if "rerank" in degraded or "rerank_partial" in degraded:
+                    _rel.append("rerank_ok")
+                if _keep is None or any(_keep.get(_k) is False for _k in _rel):
+                    payload["degraded_note"] += (
+                        " Бэкенд, вероятно, холоден после рестарта/простоя:"
+                        " см. help://stats (backend_keepalive);"
+                        " повторите запрос через несколько секунд."
+                    )
         # Calibration: scores are relative to the strongest hit of THIS query
         # (rerank normalization), so a top below 0.9 means every candidate is a
         # weak match — even if some vector channel rates it "high". Say so
@@ -6623,6 +7348,16 @@ class Searcher:
                     "через object()/search() с полной формулировкой."
                 )
                 payload["hint"] = (str(payload.get("hint") or "") + " " + payload["weak_note"]).strip()
+        # Audit R211/M-1 (fb-76b238f30541): the keyword-coverage promotion
+        # (concept_promoted reason='query_keyword_coverage') states itself as
+        # «это не точное имя», yet its CamelCase name parts made exact_name_hit
+        # true through _name_in_query — so the documented weak_answer rule (2)
+        # (partial coverage with score < 0.90) silently never fired:
+        # 'output сообщение пользователю' -> СообщениеПользователю 0.850,
+        # uncovered 'output', no markers. Apply rule (2) on this branch only;
+        # complete coverage, a genuine exact/aka rank1 and corrected answers
+        # keep their exemptions. Ranking untouched.
+        Searcher._keyword_coverage_weak_rule(payload, signals)
         # N-11 (audit R119): mark duplicate (name, kind) rows in the same window.
         _sib_counts: dict[tuple[str, str], int] = {}
         for _row in payload["results"]:
@@ -6710,7 +7445,34 @@ class Searcher:
         force_lexical: bool = False,
         _anchor_probe: bool = False,
     ) -> dict[str, Any]:
-        """Public search: always explain a capped limit, including on miss paths."""
+        """Public search: always explain a capped limit, including on miss paths.
+
+        Audit R212/M-1: track nesting depth around the whole pass. Inner probe
+        searches (coverage shallow-probe, near-name trials) end in
+        _ensure_weak_note too, but they hand their payload to the outer pass,
+        whose score-gated weak branches must still judge the honest value;
+        only the outermost answer gets the deterministic 1.0.
+        """
+        depth = getattr(Searcher._answer_depth, "value", 0) + 1
+        Searcher._answer_depth.value = depth
+        try:
+            return self._search_public_inner(
+                query, limit=limit, version=version, kind=kind,
+                force_lexical=force_lexical, _anchor_probe=_anchor_probe,
+            )
+        finally:
+            Searcher._answer_depth.value = depth - 1
+
+    def _search_public_inner(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        version: str | None = None,
+        kind: str | None = None,
+        force_lexical: bool = False,
+        _anchor_probe: bool = False,
+    ) -> dict[str, Any]:
         t_public = time.perf_counter()
         # R110/N3: a corrected answer involves suggestion/existence probes even
         # when its underlying search came from cache. Remember the finished,
@@ -6729,6 +7491,7 @@ class Searcher:
         # Audit R200/A: label picture-library names in every answer path
         # (fresh, internal caches), before weak_note is derived from hint.
         payload = self._annotate_picture_library(payload, query)
+        payload = self._annotate_format_mask(payload, query)
         # A BSL syntax phrase is not a name. Rerank can still attach a perfect
         # score to whatever wording shares a token; say that explicitly instead
         # of presenting a confident object as the answer (audit R47).
@@ -7110,6 +7873,13 @@ class Searcher:
             bare_name
             and not syntax_phrase
             and payload.get("results")
+            # Audit R203/N-3: parameterized-member cards match through the
+            # template/syntax channels, never exact (their stored name is the
+            # '<Имя' placeholder) — but when the DISPLAYED top name equals the
+            # query, «Совпадения по точному имени нет» contradicts the name and
+            # the legal score=1.0 («имя = весь запрос»). No caveat then.
+            and str(payload["results"][0].get("name") or "").strip().lower().replace("ё", "е")
+            != str(query or "").strip().lower().replace("ё", "е")
             and not payload.get("query_correction")
             and not payload.get("version_note")
             and not any(
@@ -7125,9 +7895,16 @@ class Searcher:
             payload.setdefault("promotion_caveat", promo_note)
         # Dotted paths get the same rule: without an exact owner.member match
         # (or alias) and without query_correction the ranking is semantic
-        # proximity only (audit R51 / fb-a72b502467bf).
+        # proximity only (audit R51 / fb-a72b502467bf). Dots inside date/time
+        # format masks are not owner.member separators: 'дд.мм.гггг формат'
+        # never used the dotted form, so the 'владелец.член' wording would
+        # contradict the query itself (audit R208/M-3) — and its Latin twin
+        # 'yyyy-mm-dd формат' carries no caveat at all, so parity says stay
+        # silent here. Bare/homonym guards below are untouched.
+        _no_mask_query = _strip_format_masks((query or "").lower().replace("ё", "е"))
         if (
             "." in query
+            and "." in _no_mask_query
             and not syntax_phrase
             and payload.get("results")
             and not payload.get("query_correction")
