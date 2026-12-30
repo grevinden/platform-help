@@ -1,4 +1,4 @@
-"""Sidecar integrity checks from ANALYZE.md §3.2."""
+"""Sidecar integrity checks from docs/audit/analyze.md §3.2."""
 
 from __future__ import annotations
 

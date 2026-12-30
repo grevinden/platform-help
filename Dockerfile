@@ -7,7 +7,7 @@
 #           from the per-version data images (the published image).
 #
 # The final assembly copies precomputed vectors; it never calls the embedding
-# service.  Publish the data images first (Dockerfile.data), then build the
+# service.  Publish the data images first (docker/Dockerfile.data), then build the
 # default target.  The data stages are not built in CI.
 
 ARG RUST_IMAGE=rust:1.89-slim-bookworm

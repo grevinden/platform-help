@@ -66,8 +66,8 @@ for archive in "$STAGE"/*.tar.zst; do
 done
 
 notes=$STAGE/../release-notes.md
-# The full user guide lives in RELEASE.md; ship it as the release body and asset.
-cp "$STAGE/../RELEASE.md" "$notes"
+# The install guide lives in docs/install.md; ship it as the release body, plus the changelog.
+cp docs/install.md "$notes"
 
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
     echo "release $TAG already exists, uploading into it"
@@ -75,7 +75,7 @@ else
     gh release create "$TAG" --repo "$REPO" --title "Данные $latest" --notes-file "$notes"
 fi
 
-for file in "$STAGE"/* "$STAGE/../RELEASE.md"; do
+for file in "$STAGE"/* docs/changelog.md; do
     echo "uploading $(basename "$file")"
     gh release upload "$TAG" --repo "$REPO" --clobber "$file"
 done

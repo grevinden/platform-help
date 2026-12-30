@@ -1413,7 +1413,7 @@ class Searcher:
         self.versions: list[str] = [
             item["version"] for item in self.manifest.get("versions") or []
         ]
-        # Concurrency model (docs/PLAN.md, «Модель параллелизма»):
+        # Concurrency model (docs/audit/plan-log.md §22, «Модель параллелизма»):
         # _cache_lock guards only the small in-memory caches (microsecond sections);
         # _db_lock serializes round-trips of the single shared SurrealKV connection
         # (a second connection to the same path cannot be opened). Embedding/rerank

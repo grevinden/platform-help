@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -949,8 +948,8 @@ def test_feedback_list_clamps_limit_with_note(tmp_path: Any) -> None:
     assert "minimum" not in schema and "maximum" not in schema
 
 
-def test_feedback_tool_enum_covers_meta_tools() -> None:
-    mcp = _server({}, feedback_path=Path("unused.jsonl"))
+def test_feedback_tool_enum_covers_meta_tools(tmp_path) -> None:
+    mcp = _server({}, feedback_path=tmp_path / "unused.jsonl")
     tool = mcp._tool_manager.get_tool("feedback")
     enum = tool.parameters["properties"]["tool"]["enum"]
     assert "feedback_list" in enum and "feedback" in enum

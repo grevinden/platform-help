@@ -1,4 +1,4 @@
-"""Version correctness tests from ANALYZE.md §1.2/§1.5."""
+"""Version correctness tests from docs/audit/analyze.md §1.2/§1.5."""
 
 from __future__ import annotations
 

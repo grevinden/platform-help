@@ -1,227 +1,13 @@
-# platform-help — справка платформы 1С как граф с гибридным поиском и MCP
+# Changelog ux8 → ux25
 
-Это поставка проекта `grevinden/platform-help`. Ниже — что это, зачем оно агенту,
-как установить, как пользоваться и как добавлять новые версии платформы.
+Единая история UX-релизов MCP-сервиса. Раньше она вдвойне велась в корневом
+`RELEASE.md` (заметки релизов) и `docs/PLAN.md` §9–31 (подробный лог);
+заметки релизов — ниже, подробные раунды аудита с замерами —
+[`docs/audit/plan-log.md`](audit/plan-log.md), внешний аудит —
+[`docs/audit/analyze.md`](audit/analyze.md). Установка и использование —
+[`docs/install.md`](install.md) и [`docs/usage.md`](usage.md).
 
-## 1. Зачем это нужно и чем решение лучше «просто текста справки»
-
-`platform-help` превращает справку платформы 1С:Предприятие 8 в **граф объектов**
-с гибридным поиском и MCP-сервером. В одной базе лежат сразу несколько версий
-платформы (сейчас 8.3.10.2772, 8.3.18.1959, 8.3.27.2490); один вызов инструмента
-возвращает всё окружение объекта и его историю.
-
-Плюсы для агента и разработчика:
-
-* **Один объект целиком, а не кусок страницы.** `object` отдаёт сигнатуру,
-  параметры, типы, членов владельца, примеры, «см. также» и историю по версиям.
-  Агенту не нужно собирать ответ из нескольких запросов.
-* **Тексты статей внутри карточки.** Тип несёт описание, примечания, примеры и
-  see_also из статьи справки; примеры — отдельные карточки. Поиск находит тип
-  по смысловому описанию, а не только по имени.
-* **Настоящая мультиверсионность.** Идентичная карточка хранится один раз и
-  имеет `versions[]`. Разные состояния связаны рёбрами `version_of` с
-  `from_version`, `to_version`, `changed`, `fields`, `similarity`. Переименование
-  — алиас `aka` в одной личности, а не два разных объекта. Можно посмотреть,
-  как метод изменился: например, `object("Прозрачный")` показывает
-  `ПрозрачныйФон` в 8.3.10/8.3.18 и `Прозрачный` в 8.3.27.
-* **Качество поиска проверено.** Golden-набор: MRR@10 0.8718, hit@1 0.8718.
-  Слепой набор (17 вопросов 1С:Напарника, зафиксирован до прогона): при пуле
-  реранка 200 — MRR@10 0.7917, hit@5 0.9412, hit@10 1.0. Пул 200 выбран
-  по умолчанию; 400 не даёт прироста. Поиск состоит из 6 каналов: точное имя,
-  FTS, плотные HNSW+DISKANN, sparse bge-m3, ColBERT MaxSim, реранк
-  cross-encoder; слияние RRF + графовый буст.
-* **Воспроизводимость без сервиса.** Готовые тома версий содержат все векторы;
-  сборка из них (`--offline`) даёт те же cardinality и результаты. Проверено
-  сравнением: 44 363 карточки, 219 553 текста sidecar, `RESULT: identical`.
-* **Деградация без поломки.** Если сервис эмбеддингов недоступен, поиск
-  продолжает работать на точном и полнотекстовых каналах.
-* **Локально и без внешней БД.** SurrealDB embedded (`surrealkv://`), ColBERT
-  FP16 и sparse CSR в бинарном sidecar; MCP на официальном SDK, streamable HTTP
-  и stdio, без UI.
-
-## 2. Что поставляется
-
-1. **Код** в репозитории `grevinden/platform-help`, ветка `main`.
-2. **Данные** в GitHub Release `data-8.3.27.2490`:
-   * `platform-help-db.tar.zst` — SurrealDB: карточки, рёбра, плотные векторы;
-   * `platform-help-sidecar.tar.zst` — ColBERT FP16 и разреженные векторы;
-   * `platform-help-data-<версия>.tar.zst` — по одному тому на версию
-     (корпус + `embeddings.db`);
-   * `SHA256SUMS.txt` — контрольные суммы архивов и их частей.
-3. **Docker-образы** в ghcr:
-   * `ghcr.io/grevinden/platform-help:<версия>` — готовый MCP-сервер с базой;
-   * `ghcr.io/grevinden/platform-help-data:<версия>` — том данных версии.
-
-Файлы больше 1,9 GiB разрезаны на части `*.part-00`, `part-01`, … — GitHub
-не принимает ассеты от 2 GiB. `SHA256SUMS.txt` покрывает и части, и собранный
-архив.
-
-## 3. Установка
-
-### Вариант A. Готовый образ (самый быстрый)
-
-Нужны Docker и авторизация в ghcr: пакеты требуют логина, анонимный pull
-возвращает 401. Токен должен иметь scope `read:packages`:
-
-```sh
-echo "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
-```
-
-```sh
-docker pull ghcr.io/grevinden/platform-help:8.3.27.2490
-docker run --rm -p 8000:8000 ghcr.io/grevinden/platform-help:8.3.27.2490
-```
-
-MCP доступен по `http://localhost:8000/mcp` (streamable HTTP). Для stdio:
-
-```sh
-docker run --rm -i ghcr.io/grevinden/platform-help:8.3.27.2490 stdio
-```
-
-Пример конфигурации клиента:
-
-```json
-{
-  "mcp": {
-    "servers": {
-      "platform-help": {
-        "type": "remote",
-        "url": "http://localhost:8000/mcp"
-      }
-    }
-  }
-}
-```
-
-### Вариант B. Из исходников + готовые данные из релиза
-
-```sh
-git clone https://github.com/grevinden/platform-help.git
-cd platform-help
-python -m venv .venv
-.venv/bin/pip install -e . --group dev
-```
-
-Скачайте из релиза `platform-help-db.tar.zst.part-*`,
-`platform-help-sidecar.tar.zst.part-*` и `SHA256SUMS.txt`, затем:
-
-```sh
-cat platform-help-db.tar.zst.part-* > platform-help-db.tar.zst
-cat platform-help-sidecar.tar.zst.part-* > platform-help-sidecar.tar.zst
-sha256sum -c SHA256SUMS.txt
-mkdir -p data
-tar --zstd -xf platform-help-db.tar.zst -C data        # даёт data/db
-tar --zstd -xf platform-help-sidecar.tar.zst -C data   # даёт data/sidecar
-platform-help serve --db data/db --sidecar data/sidecar
-```
-
-Сервис эмбеддингов по умолчанию `http://192.168.1.99:60174`; адрес меняется
-флагом `--embed-url` или переменной `PLATFORM_HELP_EMBED_URL`. Без него поиск
-работает на лексических каналах.
-
-### Вариант C. Сборка из готовых томов без сервиса эмбеддингов
-
-Скачайте нужные `platform-help-data-<версия>.tar.zst.part-*`, соберите архивы,
-проверьте суммы и распакуйте в `data/containers/<версия>`. Затем:
-
-```sh
-platform-help build --offline \
-  --data data/containers/8.3.10.2772 \
-  --data data/containers/8.3.18.1959 \
-  --data data/containers/8.3.27.2490 \
-  --db data/db --sidecar data/sidecar
-```
-
-Полная пересборка из `.hbk` с нуля — около 80 минут и требует сервиса
-эмбеддингов; из томов — минуты и без сервиса.
-
-## 4. Как пользоваться
-
-MCP-инструменты:
-
-| Инструмент | Что делает |
-|---|---|
-| `search(query, limit=8, version=None, kind=None)` | Гибридный поиск; ответ сгруппирован по объектам, у каждого `versions`, `states`, `changed`. |
-| `object(name, version=None)` | Всё окружение объекта: сигнатура, параметры, типы, члены, примеры, связи, история. Имя можно `РегистрНакопления.Остатки`. |
-| `graph(mode, …)` | `neighbors` — соседи, `similar` — семантически близкие, `path` — путь, `edges` — поиск по тексту связей. |
-| `sql(query)` | Read-only SurrealQL к `card`, `manifest`, `synonym`, `relation_meta` и таблицам связей. |
-
-Ресурсы: `help://stats`, `help://versions`, `help://schema`, `help://relations`.
-
-Пример: «какие методы возвращают таблицу значений» — `graph(mode="edges",
-query="возвращает таблицу значений")`: ответом будут сами рёбра с типом
-результата, а не только карточки.
-
-Фильтр `version` необязателен: без него поиск идёт по всем версиям, а
-`object` берёт состояние из новейшей. Пул реранка по умолчанию 200,
-переопределяется `--rerank-pool` у `serve` и `eval`.
-
-Проверка качества:
-
-```sh
-platform-help eval --db data/db --sidecar data/sidecar --limit 10
-platform-help eval --db data/db --sidecar data/sidecar \
-  --golden src/platform_help/blind.json
-```
-
-## 5. Как добавлять новую версию платформы
-
-1. Подготовьте вход: `<root>/<версия>/shcntx_ru.hbk` и
-   `<root>/<версия>/shlang_ru.hbk`. Можно использовать готовые корпуса
-   `corpora/<версия>/platform_data.json.gz` — тогда `.hbk` не нужны.
-2. Пересоберите базу со всеми версиями (новая версия добавляется к старым, а не
-   вместо них):
-
-   ```sh
-   platform-help build --hbk-root /hbk \
-     --db data/db --sidecar data/sidecar \
-     --cache-out data/cache.db
-   # или из готовых корпусов:
-   platform-help build --reuse-corpora --corpus-root corpora \
-     --db data/db --sidecar data/sidecar
-   ```
-
-   Идентичные карточки попадут в `versions[]` существующих состояний;
-   изменённые состояния получат новые `version_of`-рёбра с полями
-   `from_version`, `to_version`, `changed`, `fields`, `similarity`.
-3. Нарежьте тома и проверьте, что сборка из них совпадает с эталоном:
-
-   ```sh
-   platform-help pack --db data/db --sidecar data/sidecar \
-     --corpora corpora --out data/containers
-   scripts/compare-builds.py --a <эталон>/db --b data/db \
-     --a-sidecar <эталон>/sidecar --b-sidecar data/sidecar
-   ```
-4. Прогоните `eval` на golden и blind наборах, зафиксируйте метрики.
-5. Опубликуйте данные: `TAG=data-<новейшая версия> scripts/publish-data.sh`.
-   Скрипт сам нарежет архивы, посчитает `SHA256SUMS.txt` и загрузит ассеты
-   в GitHub Release.
-6. Соберите и опубликуйте образы. Для `docker push` нужен токен со scope
-   `write:packages` (токена `gh auth token` с `repo`/`workflow` недостаточно):
-
-   ```sh
-   printf '%s' "$GHCR_PAT" | docker login ghcr.io -u grevinden --password-stdin
-   docker build -f Dockerfile.data \
-     -t ghcr.io/grevinden/platform-help-data:<версия> data/containers/<версия>
-   docker push ghcr.io/grevinden/platform-help-data:<версия>
-   docker build \
-     --build-arg DATA_VERSION_1=<старая> \
-     --build-arg DATA_VERSION_2=<старая> \
-     --build-arg DATA_VERSION_3=<новая> \
-     -t ghcr.io/grevinden/platform-help:<новейшая> .
-   docker push ghcr.io/grevinden/platform-help:<новейшая>
-   ```
-
-   Для трёх и более версий добавьте `DATA_VERSION_4` и соответствующие
-   стадии/копирование в `Dockerfile` — пока в нём три слота.
-
-## 6. Устройство и лицензии
-
-* Граф: типы, методы, свойства, конструкторы, глобальные функции, примеры;
-  10 видов рёбер, у каждого текст, направление, вес и провенанс.
-* Хранилище: SurrealDB embedded; ColBERT FP16 и sparse CSR — в sidecar.
-* Лицензии: код MIT (`LICENSE`), `vendor/html-parser` MIT; тексты справки
-  принадлежат ООО «1С-Софт» (`NOTICE`). Проект не связан с 1С и не одобрен ею.
+Текущий опубликованный образ: `ghcr.io/grevinden/platform-help:8.3.27.2490-ux25`.
 
 ## MCP UX contract (ux8, 8.3.27.2490-ux8)
 
@@ -509,7 +295,7 @@ platform-help eval --db data/db --sidecar data/sidecar \
   (было 1,69), первый sql во время поиска — 3 мс, стресс 8 потоков × 25
   смешанных вызовов — 200/200 без ошибок (включая `path` и `similar`);
   дешёвые операции «во время поиска» не медленнее solo (дельта ≤ 10 мс).
-  Методика и числа: `docs/PLAN.md` §22.
+  Методика и числа: `docs/audit/plan-log.md` §22.
 * **Типизированные входные схемы.** Все параметры `search`/`object`/`graph`/
   `sql` объявлены в `tools/list` с `type`, русскими `description`, `enum`
   (`mode`, `direction`, `kind`, `relation`, `version` — версии этого сервера)
@@ -517,7 +303,7 @@ platform-help eval --db data/db --sidecar data/sidecar \
   соответствуют реальному срезу. Рантайм-валидация осталась внутри
   инструментов: на любой некорректный ввод агент по-прежнему получает
   русские `hint`/`error_ru` и `structuredContent`, enum консультативен.
-  Подробности: `docs/PLAN.md` §23.
+  Подробности: `docs/audit/plan-log.md` §23.
 
 Новые тесты: `tests/test_parallelism.py` (перекрытие двух search, sql без
 ожидания сети, сериализация раунд-трипов, мемоизация `neighbors`, стресс
@@ -542,7 +328,7 @@ platform-help eval --db data/db --sidecar data/sidecar \
   `_exact`/`_find_object` идут тремя индексными запросами + in-memory
   картой регистра. `graph path` ускорился 1,6 с → 0,13 с, `object` по
   имени — до долей миллисекунды.
-  Подробности и методика: `docs/PLAN.md` §24.
+  Подробности и методика: `docs/audit/plan-log.md` §24.
 
 Новые тесты — 8, всего 155; `ruff` и `pytest` зелёные.
 
@@ -550,7 +336,7 @@ platform-help eval --db data/db --sidecar data/sidecar \
 `sha256:0f010e84a01eda4960b5ab0c1171720878ab033ad740d5c50f4ad6986b3ede97`.
 ## Доработки по внешнему аудиту (после ux23)
 
-По статическому аудиту `ANALYZE.md` исправлены поведение версионности и
+По статическому аудиту `docs/audit/analyze.md` исправлены поведение версионности и
 целостность sidecar. Отдельного образа/тега не создавалось: правки относятся
 к исходному коду после `8.3.27.2490-ux23`, тег не двигался.
 
@@ -624,7 +410,7 @@ R191–R202 тем же оценщиком `strata/qwen3.8-flash-next` (толь
 Финальный аудит R202: 175 вызовов + дочитка 58, 0 ошибок/таймаутов/`degraded`, инварианты
 (`Массив=0.968662`, `count(card)=44363`, `weak ⇔ low_confidence ⇔ confidence_signals`,
 `Σtook_ms == total`) — 0 нарушений. Отчёт: `/tmp/opencode/audit-platform-help-r202.md`.
-Подробности: `docs/PLAN.md` §25–29, `ANALYZE.md` §13–14.
+Подробности: `docs/audit/plan-log.md` §25–29, `docs/audit/analyze.md` §13–14.
 
 Образ: `ghcr.io/grevinden/platform-help:8.3.27.2490-ux24`, digest
 `sha256:ed71e0dd2681acc59034523d8227dc268a10f367eed4089fda147ce747379b35`.
@@ -645,9 +431,9 @@ R215/M-1), маски формата (R208/M-1, R214/M-1), отключённа�
 аргументов (R214/M-2), системные сверки `help://schema` с живым поведением
 (R213–R215). Тесты: **674** (добавлены `tests/test_r203_fixes.py` …
 `tests/test_r215_fixes.py`). Проверки: `mcp_gates.mjs` **222/0** (после re-baseline,
-PLAN §30), `repro92.mjs` **15/15**, `stress198.mjs` **0/20**, органический диф
+docs/audit/plan-log.md §30), `repro92.mjs` **15/15**, `stress198.mjs` **0/20**, органический диф
 batch201b — 4 отличия из 61, обоснованные контрактами R211/R212. Непротиворечивость
-README / `ANALYZE.md` §15 / `docs/PLAN.md` §30–31 / `help://schema` сверена живьём.
+README / `docs/audit/analyze.md` §15 / `docs/audit/plan-log.md` §30–31 / `help://schema` сверена живьём.
 Финальные аудиты: R216 — 159 вызовов, инварианты 94 конвертов, 0 нарушений; R217 —
 160 вызовов, инварианты 84 ответов (45 weak), 0 нарушений; отчёты
 `/tmp/opencode/audit-platform-help-r216.md`, `/tmp/opencode/audit-platform-help-r217.md`.
@@ -657,5 +443,21 @@ README / `ANALYZE.md` §15 / `docs/PLAN.md` §30–31 / `help://schema` свер
 (авторитетная сверка `docker buildx imagetools inspect` — совпал с push). Живой smoke на
 образе (`docker run --network=host -e PORT=8036`): **9/9**, прогрев без деградаций
 (первый запрос 897.7 мс, degraded=null); проверка `Массив` ожидает честный identity-грант
-1.0 вместо ux24-значения 0.968662 (re-baseline гейтов, PLAN §30). Тег `8.3.27.2490-ux25` и push
+1.0 вместо ux24-значения 0.968662 (re-baseline гейтов, docs/audit/plan-log.md §30). Тег `8.3.27.2490-ux25` и push
 ветки main с тегом в origin — этот же коммит публикации.
+
+---
+
+## Подробный журнал (docs/audit/plan-log.md)
+
+Хронология и детали, которые не входят в заметки релизов:
+
+* §8 «Осталось» — чек-лист поставки на раннем этапе;
+* §9–24 — рабочие записи ux8–ux23 (контракты, модель параллелизма §22,
+  типизированные схемы §23, индексные точные поиска §24);
+* §25 — доработки по внешнему аудитору (`docs/audit/analyze.md`);
+* §26 — независимый UX-аудит, раунды 1–11 (финал 10/10);
+* §27–28 — раунды R199–R202 (zero-hit weak_note, БиблиотекаКартинок, маски даты);
+* §29 — фиксация цикла R191–R202 в релизе ux24;
+* §30–31 — re-baseline четырёх исторических гейтов и цикл R203+, завершившийся
+  публикацией ux25 (два 10/10 подряд, R216/R217).

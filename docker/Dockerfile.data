@@ -2,7 +2,7 @@
 #
 # One platform version as a data-only image.
 #
-#   docker build -f Dockerfile.data \
+#   docker build -f docker/Dockerfile.data \
 #     -t ghcr.io/grevinden/platform-help-data:8.3.10.2772 \
 #     data/containers/8.3.10.2772
 #
